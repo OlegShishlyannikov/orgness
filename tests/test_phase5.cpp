@@ -269,11 +269,17 @@ TEST_CASE("Web tools: HTML cleanup, SSRF blocking, loopback fetch & search",
   // SSRF defense.
   REQUIRE(llm::IsBlockedWebUrl("file:///etc/passwd"));
   REQUIRE(llm::IsBlockedWebUrl("http://localhost:8080/secret"));
+  REQUIRE(llm::IsBlockedWebUrl("http://localhost./secret"));
   REQUIRE(llm::IsBlockedWebUrl("http://127.0.0.1/admin"));
   REQUIRE(llm::IsBlockedWebUrl("http://10.0.0.5/internal"));
   REQUIRE(llm::IsBlockedWebUrl("http://169.254.169.254/latest/meta-data"));
   REQUIRE(llm::IsBlockedWebUrl("http://192.168.1.1/"));
+  REQUIRE(llm::IsBlockedWebUrl("http://198.18.0.1/"));
   REQUIRE(llm::IsBlockedWebUrl("http://[::1]/"));
+  REQUIRE(llm::IsBlockedWebUrl("http://[::ffff:127.0.0.1]/"));
+  REQUIRE(llm::IsBlockedWebUrl("http://[::ffff:169.254.169.254]/latest/meta-data"));
+  REQUIRE(llm::IsBlockedWebUrl("http://[64:ff9b::127.0.0.1]/"));
+  REQUIRE(llm::IsBlockedWebUrl("http://nonexistent.invalid.test.localdomain/"));
   REQUIRE_FALSE(llm::IsBlockedWebUrl("http://127.0.0.1:9999/ok",
                                      /*allow_loopback=*/true));
 

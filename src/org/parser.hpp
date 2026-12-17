@@ -14,7 +14,9 @@ struct ParseFileResult {
   std::string error;
 };
 
-std::string UnescapeOrgLine(std::string_view line, bool block_mode);
+std::string UnescapeOrgLine(std::string_view line,
+                            bool block_mode,
+                            bool drawer_mode = false);
 OrgDocument ParseOrg(std::string_view content);
 ParseFileResult ParseOrgFile(const std::filesystem::path& path);
 

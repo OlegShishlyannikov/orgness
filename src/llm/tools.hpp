@@ -75,6 +75,7 @@ struct ToolContext {
   std::function<QuestionAnswer(const QuestionRequest&)> ask_question = {};
   std::function<ToolOutput(const OrgMutationRequest&)> apply_org_mutation = {};
   std::function<ToolOutput(const SubagentRequest&)> invoke_subagent = {};
+  std::function<void(std::string_view)> register_secret = {};
   int subagent_depth = 0;
 
   ToolContext() = default;
@@ -99,6 +100,10 @@ struct ToolOutput {
   std::string result_lang;
   bool persist_node = false;
   std::string checkpoint_id;
+  // When set, persisted .org TOOL nodes store this redacted text instead of
+  // `content` and artifact offloading is suppressed, while `content` is still
+  // returned in-memory to the active LLM turn.
+  std::optional<std::string> log_output_override;
 
   ToolOutput() = default;
   ToolOutput(std::string c,
@@ -106,13 +111,15 @@ struct ToolOutput {
              std::string sum = {},
              std::string lang = {},
              bool persist = false,
-             std::string cp_id = {})
+             std::string cp_id = {},
+             std::optional<std::string> log_override = std::nullopt)
       : content(std::move(c)),
         is_error(err),
         summary(std::move(sum)),
         result_lang(std::move(lang)),
         persist_node(persist),
-        checkpoint_id(std::move(cp_id)) {}
+        checkpoint_id(std::move(cp_id)),
+        log_output_override(std::move(log_override)) {}
 };
 
 class ToolRegistry {
@@ -164,6 +171,16 @@ class ToolRegistry {
     const std::lock_guard<std::mutex> lock(mu_);
     const auto it = index_.find(std::string(name));
     return it != index_.end() && entries_[it->second].spec.requires_approval;
+  }
+
+  bool IsMutating(std::string_view name) const {
+    const std::lock_guard<std::mutex> lock(mu_);
+    const auto it = index_.find(std::string(name));
+    if (it == index_.end()) {
+      return false;
+    }
+    const auto& spec = entries_[it->second].spec;
+    return spec.is_mutating.value_or(spec.requires_approval);
   }
 
   ToolOutput Execute(std::string_view name,

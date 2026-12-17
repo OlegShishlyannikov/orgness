@@ -1,5 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "test_temp_dir.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <ctime>
@@ -353,10 +355,8 @@ TEST_CASE("SCHEDULE_TOOLS config parses, inherits, validates, and governs RunMan
   CHECK_FALSE(ResolveConfig(doc, "r3").Ok());
 
   namespace fs = std::filesystem;
-  const fs::path ws = fs::temp_directory_path() / "orgness_sched_tools_test";
-  std::error_code ec;
-  fs::remove_all(ws, ec);
-  fs::create_directories(ws, ec);
+  orgness::test::ScopedTempDir tmp_ws("sched_tools");
+  const fs::path& ws = tmp_ws.path;
 
   auto run_mode = [&](ToolApprovalMode mode, const std::string& fname,
                       std::string& tool_reply) {
@@ -399,8 +399,6 @@ TEST_CASE("SCHEDULE_TOOLS config parses, inherits, validates, and governs RunMan
   std::string auto_reply;
   run_mode(ToolApprovalMode::Auto, "allowed.txt", auto_reply);
   CHECK(fs::exists(ws / "allowed.txt"));
-
-  fs::remove_all(ws, ec);
 }
 
 TEST_CASE("SetNodeDeadline preserves SCHEDULED and CycleNodeTodoKeyword respects #+TODO",

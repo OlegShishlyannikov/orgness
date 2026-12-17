@@ -1,8 +1,11 @@
 #include "llm/mcp_client.hpp"
 
+#include "llm/http_stream.hpp"
 #include "llm/sse.hpp"
 #include "org/document.hpp"
 #include "util/log.hpp"
+#include "util/subprocess.hpp"
+#include "util/text.hpp"
 
 #include <curl/curl.h>
 
@@ -17,6 +20,7 @@
 #include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace orgness::llm {
 
@@ -24,12 +28,11 @@ namespace {
 
 std::once_flag g_mcp_init_once;
 constexpr size_t kMaxHttpRespBytes = 2 * 1024 * 1024;
+constexpr size_t kMaxStdioRespBytes = 4 * 1024 * 1024;
 
 void EnsureMcpRuntimeInit() {
-  std::call_once(g_mcp_init_once, [] {
-    std::signal(SIGPIPE, SIG_IGN);
-    curl_global_init(CURL_GLOBAL_DEFAULT);
-  });
+  std::call_once(g_mcp_init_once, [] { std::signal(SIGPIPE, SIG_IGN); });
+  EnsureCurlGlobalInitialized();
 }
 
 void CloseFdSafe(int& fd) {
@@ -37,16 +40,6 @@ void CloseFdSafe(int& fd) {
     ::close(fd);
     fd = -1;
   }
-}
-
-std::string ToLowerAscii(std::string_view sv) {
-  std::string out;
-  out.reserve(sv.size());
-  for (char c : sv) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
 }
 
 bool WriteAllFd(int fd, std::string_view data) {
@@ -68,6 +61,7 @@ struct McpHttpBuf {
   std::string body;
   std::string content_type;
   std::string session_id;
+  bool overflowed = false;
   const std::function<bool()>* cancelled = nullptr;
 };
 
@@ -77,10 +71,12 @@ size_t McpWriteCb(char* ptr, size_t size, size_t nmemb, void* ud) {
   if (b->cancelled && *b->cancelled && (*b->cancelled)()) {
     return 0;
   }
-  if (b->body.size() < kMaxHttpRespBytes) {
-    const size_t take = std::min(kMaxHttpRespBytes - b->body.size(), total);
-    b->body.append(ptr, take);
+  if (b->body.size() > kMaxHttpRespBytes ||
+      total > kMaxHttpRespBytes - b->body.size()) {
+    b->overflowed = true;
+    return 0;
   }
+  b->body.append(ptr, total);
   return total;
 }
 
@@ -98,9 +94,9 @@ size_t McpHeaderCb(char* ptr, size_t size, size_t nmemb, void* ud) {
     while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
       val.remove_prefix(1);
     }
-    if (org::EqualsIgnoreCaseAscii(key, "content-type")) {
-      b->content_type = ToLowerAscii(val);
-    } else if (org::EqualsIgnoreCaseAscii(key, "mcp-session-id")) {
+    if (util::EqualsIgnoreCaseAscii(key, "content-type")) {
+      b->content_type = util::ToLowerAscii(val);
+    } else if (util::EqualsIgnoreCaseAscii(key, "mcp-session-id")) {
       b->session_id = std::string(val);
     }
   }
@@ -147,8 +143,8 @@ std::vector<McpServerConfig> ParseMcpServerConfigs(const GlobalConfig& cfg) {
       sc.url = std::string(*url);
     }
     if (const auto tr = entry.Get("TRANSPORT")) {
-      if (org::EqualsIgnoreCaseAscii(*tr, "http") ||
-          org::EqualsIgnoreCaseAscii(*tr, "streamable-http")) {
+      if (util::EqualsIgnoreCaseAscii(*tr, "http") ||
+          util::EqualsIgnoreCaseAscii(*tr, "streamable-http")) {
         sc.transport = McpTransport::Http;
       } else {
         sc.transport = McpTransport::Stdio;
@@ -168,9 +164,9 @@ std::vector<McpServerConfig> ParseMcpServerConfigs(const GlobalConfig& cfg) {
       sc.read_api_key_command = std::string(*key_cmd);
     }
     if (const auto app = entry.Get("APPROVAL")) {
-      if (org::EqualsIgnoreCaseAscii(*app, "readonly")) {
+      if (util::EqualsIgnoreCaseAscii(*app, "readonly")) {
         sc.approval = McpApprovalPolicy::ReadOnly;
-      } else if (org::EqualsIgnoreCaseAscii(*app, "auto")) {
+      } else if (util::EqualsIgnoreCaseAscii(*app, "auto")) {
         sc.approval = McpApprovalPolicy::Auto;
       } else {
         sc.approval = McpApprovalPolicy::Ask;
@@ -202,17 +198,34 @@ bool McpClient::Connect(std::string* error_out) {
   }
 
   if (cfg_.transport == McpTransport::Stdio) {
+    // Prepare argv and sanitized envp strictly BEFORE fork().
+    std::string sh_bin = "/bin/sh";
+    std::string sh_flag = "-c";
+    std::string sh_cmd = cfg_.command;
+    char* const child_argv[] = {sh_bin.data(), sh_flag.data(), sh_cmd.data(),
+                                nullptr};
+    std::vector<std::string> env_storage =
+        util::BuildFilteredEnv(/*strip_sensitive=*/true);
+    std::vector<char*> env_ptrs;
+    env_ptrs.reserve(env_storage.size() + 1);
+    for (auto& e : env_storage) {
+      env_ptrs.push_back(e.data());
+    }
+    env_ptrs.push_back(nullptr);
+
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
-    if (::pipe(in_pipe) != 0 || ::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0) {
+    if (::pipe2(in_pipe, O_CLOEXEC) != 0 ||
+        ::pipe2(out_pipe, O_CLOEXEC) != 0 ||
+        ::pipe2(err_pipe, O_CLOEXEC) != 0) {
       CloseFdSafe(in_pipe[0]);
       CloseFdSafe(in_pipe[1]);
       CloseFdSafe(out_pipe[0]);
       CloseFdSafe(out_pipe[1]);
       CloseFdSafe(err_pipe[0]);
       CloseFdSafe(err_pipe[1]);
-      if (error_out) *error_out = "pipe() failed";
+      if (error_out) *error_out = "pipe2() failed";
       return false;
     }
     const pid_t pid = ::fork();
@@ -228,26 +241,30 @@ bool McpClient::Connect(std::string* error_out) {
     }
     if (pid == 0) {
       (void)::setpgid(0, 0);
-      (void)::dup2(in_pipe[0], STDIN_FILENO);
-      (void)::dup2(out_pipe[1], STDOUT_FILENO);
-      (void)::dup2(err_pipe[1], STDERR_FILENO);
-      ::close(in_pipe[0]);
-      ::close(in_pipe[1]);
-      ::close(out_pipe[0]);
-      ::close(out_pipe[1]);
-      ::close(err_pipe[0]);
-      ::close(err_pipe[1]);
-      ::execl("/bin/sh", "sh", "-c", cfg_.command.c_str(),
-              static_cast<char*>(nullptr));
+      ::signal(SIGPIPE, SIG_DFL);
+      if (in_pipe[0] == STDIN_FILENO) {
+        (void)::fcntl(STDIN_FILENO, F_SETFD, 0);
+      } else {
+        (void)::dup2(in_pipe[0], STDIN_FILENO);
+      }
+      if (out_pipe[1] == STDOUT_FILENO) {
+        (void)::fcntl(STDOUT_FILENO, F_SETFD, 0);
+      } else {
+        (void)::dup2(out_pipe[1], STDOUT_FILENO);
+      }
+      if (err_pipe[1] == STDERR_FILENO) {
+        (void)::fcntl(STDERR_FILENO, F_SETFD, 0);
+      } else {
+        (void)::dup2(err_pipe[1], STDERR_FILENO);
+      }
+      // Original pipe FDs carry O_CLOEXEC and close automatically on execve.
+      ::execve("/bin/sh", child_argv, env_ptrs.data());
       ::_exit(127);
     }
     (void)::setpgid(pid, pid);
     ::close(in_pipe[0]);
     ::close(out_pipe[1]);
     ::close(err_pipe[1]);
-    (void)::fcntl(in_pipe[1], F_SETFD, FD_CLOEXEC);
-    (void)::fcntl(out_pipe[0], F_SETFD, FD_CLOEXEC);
-    (void)::fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
     const int fl = ::fcntl(out_pipe[0], F_GETFL, 0);
     if (fl >= 0) {
       (void)::fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK);
@@ -300,24 +317,14 @@ bool McpClient::Connect(std::string* error_out) {
   };
   nlohmann::json init_resp;
   if (!SendJsonRpc(init_req, init_resp, {}, error_out)) {
-    // Clean up stdio child if initialize failed.
-    connected_.store(false, std::memory_order_release);
-    if (child_pid_ > 0) {
-      CloseFdSafe(stdin_fd_);
-      CloseFdSafe(stdout_fd_);
-      (void)::kill(-child_pid_, SIGKILL);
-      int st = 0;
-      while (::waitpid(child_pid_, &st, 0) < 0 && errno == EINTR) {
-      }
-      child_pid_ = -1;
-      if (stderr_thread_.joinable()) stderr_thread_.join();
-    }
+    CleanupChildLocked();
     return false;
   }
   if (init_resp.contains("error")) {
     if (error_out) {
       *error_out = "MCP initialize error: " + init_resp["error"].dump();
     }
+    CleanupChildLocked();
     return false;
   }
   (void)SendNotification(
@@ -340,14 +347,35 @@ bool McpClient::SendNotification(const nlohmann::json& notif) {
   return true;
 }
 
-bool McpClient::SendJsonRpc(const nlohmann::json& req,
-                            nlohmann::json& resp_out,
-                            const std::function<bool()>& is_cancelled,
-                            std::string* error_out) {
+void McpClient::CleanupChildLocked() {
+  connected_.store(false, std::memory_order_release);
+  CloseFdSafe(stdin_fd_);
+  CloseFdSafe(stdout_fd_);
+  CloseFdSafe(stderr_fd_);
+  if (child_pid_ > 0) {
+    (void)::kill(-child_pid_, SIGKILL);
+    int st = 0;
+    while (::waitpid(child_pid_, &st, 0) < 0 && errno == EINTR) {
+    }
+    child_pid_ = -1;
+  }
+  if (stderr_thread_.joinable()) {
+    stderr_thread_.join();
+  }
+  read_buf_.clear();
+}
+
+bool McpClient::SendJsonRpc(
+    const nlohmann::json& req,
+    nlohmann::json& resp_out,
+    const std::function<bool()>& is_cancelled,
+    std::string* error_out,
+    const std::function<void(std::string_view)>& register_secret) {
   if (cfg_.transport == McpTransport::Stdio) {
     return SendJsonRpcStdio(req, resp_out, is_cancelled, error_out);
   }
-  return SendJsonRpcHttp(req, resp_out, is_cancelled, error_out);
+  return SendJsonRpcHttp(req, resp_out, is_cancelled, error_out,
+                         register_secret);
 }
 
 bool McpClient::SendJsonRpcStdio(const nlohmann::json& req,
@@ -355,10 +383,12 @@ bool McpClient::SendJsonRpcStdio(const nlohmann::json& req,
                                  const std::function<bool()>& is_cancelled,
                                  std::string* error_out) {
   if (stdin_fd_ < 0 || stdout_fd_ < 0) {
+    connected_.store(false, std::memory_order_release);
     if (error_out) *error_out = "MCP stdio pipes are closed";
     return false;
   }
   if (!WriteAllFd(stdin_fd_, req.dump() + "\n")) {
+    CleanupChildLocked();
     if (error_out) *error_out = "failed writing JSON-RPC request to MCP server";
     return false;
   }
@@ -403,24 +433,36 @@ bool McpClient::SendJsonRpcStdio(const nlohmann::json& req,
     if (pr == 0) continue;
     const ssize_t n = ::read(stdout_fd_, buf, sizeof(buf));
     if (n > 0) {
+      if (read_buf_.size() > kMaxStdioRespBytes ||
+          static_cast<size_t>(n) > kMaxStdioRespBytes - read_buf_.size()) {
+        CleanupChildLocked();
+        if (error_out) {
+          *error_out = "MCP stdio response exceeded maximum buffer limit";
+        }
+        return false;
+      }
       read_buf_.append(buf, static_cast<size_t>(n));
     } else if (n == 0) {
+      CleanupChildLocked();
       if (error_out) *error_out = "MCP server closed stdout unexpectedly";
       return false;
     } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+      CleanupChildLocked();
       if (error_out) *error_out = "read() failed on MCP server";
       return false;
     }
   }
 }
 
-bool McpClient::SendJsonRpcHttp(const nlohmann::json& req,
-                                nlohmann::json& resp_out,
-                                const std::function<bool()>& is_cancelled,
-                                std::string* error_out) {
+bool McpClient::SendJsonRpcHttp(
+    const nlohmann::json& req,
+    nlohmann::json& resp_out,
+    const std::function<bool()>& is_cancelled,
+    std::string* error_out,
+    const std::function<void(std::string_view)>& register_secret) {
   std::string api_key;
   if (!cfg_.read_api_key_command.empty() &&
-      !org::EqualsIgnoreCaseAscii(cfg_.read_api_key_command, "none")) {
+      !util::EqualsIgnoreCaseAscii(cfg_.read_api_key_command, "none")) {
     if (!secret_cache_) {
       if (error_out) *error_out = "secret cache unavailable for MCP HTTP auth";
       return false;
@@ -430,6 +472,9 @@ bool McpClient::SendJsonRpcHttp(const nlohmann::json& req,
                                 api_key, kerr)) {
       if (error_out) *error_out = "MCP auth key failed: " + kerr;
       return false;
+    }
+    if (register_secret && !api_key.empty()) {
+      register_secret(api_key);
     }
   }
 
@@ -490,12 +535,19 @@ bool McpClient::SendJsonRpcHttp(const nlohmann::json& req,
   }
   if (rc != CURLE_OK) {
     if (error_out) {
-      *error_out = (errbuf[0] != '\0') ? std::string(errbuf)
-                                       : std::string(curl_easy_strerror(rc));
+      *error_out = hb.overflowed
+                       ? std::string("MCP HTTP response exceeds size limit")
+                       : ((errbuf[0] != '\0')
+                              ? std::string(errbuf)
+                              : std::string(curl_easy_strerror(rc)));
     }
     return false;
   }
   if (status < 200 || status >= 300) {
+    if ((status == 401 || status == 403) && secret_cache_ &&
+        !cfg_.read_api_key_command.empty()) {
+      secret_cache_->Invalidate(cfg_.read_api_key_command);
+    }
     if (error_out) {
       *error_out = "MCP HTTP " + std::to_string(status) +
                    (hb.body.empty() ? "" : (": " + hb.body.substr(0, 200)));
@@ -547,6 +599,7 @@ bool McpClient::ListTools(std::vector<McpDiscoveredTool>& out,
   }
   const std::lock_guard<std::mutex> lock(rpc_mu_);
   const std::string srv_tok = SanitizeMcpToken(cfg_.name);
+  std::unordered_set<std::string> seen_reg_names;
   std::string cursor;
 
   for (int page = 0; page < 16; ++page) {
@@ -582,7 +635,13 @@ bool McpClient::ListTools(std::vector<McpDiscoveredTool>& out,
         McpDiscoveredTool dt;
         dt.server_name = cfg_.name;
         dt.tool_name = tname;
-        dt.registered_name = "mcp__" + srv_tok + "__" + SanitizeMcpToken(tname);
+        const std::string base_reg =
+            "mcp__" + srv_tok + "__" + SanitizeMcpToken(tname);
+        std::string reg_name = base_reg;
+        for (int suffix = 2; !seen_reg_names.insert(reg_name).second; ++suffix) {
+          reg_name = base_reg + "_" + std::to_string(suffix);
+        }
+        dt.registered_name = std::move(reg_name);
         dt.description = t.value("description", std::string{});
         if (t.contains("inputSchema") && t["inputSchema"].is_object()) {
           dt.input_schema = t["inputSchema"];
@@ -591,6 +650,7 @@ bool McpClient::ListTools(std::vector<McpDiscoveredTool>& out,
                              {"properties", nlohmann::json::object()}};
         }
         dt.requires_approval = (cfg_.approval == McpApprovalPolicy::Ask);
+        dt.is_mutating = (cfg_.approval != McpApprovalPolicy::ReadOnly);
         out.push_back(std::move(dt));
       }
     }
@@ -602,9 +662,11 @@ bool McpClient::ListTools(std::vector<McpDiscoveredTool>& out,
   return true;
 }
 
-ToolOutput McpClient::CallTool(std::string_view tool_name,
-                               const nlohmann::json& arguments,
-                               const std::function<bool()>& is_cancelled) {
+ToolOutput McpClient::CallTool(
+    std::string_view tool_name,
+    const nlohmann::json& arguments,
+    const std::function<bool()>& is_cancelled,
+    const std::function<void(std::string_view)>& register_secret) {
   std::string err;
   if (!IsConnected() && !Connect(&err)) {
     return {"MCP connect failed (" + cfg_.name + "): " + err, true,
@@ -623,7 +685,7 @@ ToolOutput McpClient::CallTool(std::string_view tool_name,
        }},
   };
   nlohmann::json resp;
-  if (!SendJsonRpc(req, resp, is_cancelled, &err)) {
+  if (!SendJsonRpc(req, resp, is_cancelled, &err, register_secret)) {
     return {"MCP call failed (" + cfg_.name + "/" + std::string(tool_name) +
                 "): " + err,
             true, std::string(tool_name), "", true};
@@ -709,10 +771,18 @@ void McpManager::SyncFromConfig(const GlobalConfig& cfg,
                                 std::vector<std::string>* errors_out) {
   const auto parsed = ParseMcpServerConfigs(cfg);
   const std::lock_guard<std::mutex> lock(mu_);
+  const auto now = std::chrono::steady_clock::now();
   if (parsed == last_configs_) {
-    return;
+    // Retry transient discovery failures after a 10-second cooldown instead of
+    // caching them forever.
+    if (!last_sync_had_error_ ||
+        (now - last_sync_time_) < std::chrono::seconds(10)) {
+      return;
+    }
   }
   last_configs_ = parsed;
+  last_sync_time_ = now;
+  last_sync_had_error_ = false;
 
   // Map desired configs by server name.
   std::unordered_map<std::string, McpServerConfig> desired;
@@ -747,6 +817,7 @@ void McpManager::SyncFromConfig(const GlobalConfig& cfg,
     std::vector<McpDiscoveredTool> tools;
     std::string err;
     if (!client->ListTools(tools, &err)) {
+      last_sync_had_error_ = true;
       util::Log().warn("mcp[{}] discovery failed: {}", sc.name, err);
       if (errors_out) {
         errors_out->push_back(sc.name + ": " + err);
@@ -761,12 +832,14 @@ void McpManager::SyncFromConfig(const GlobalConfig& cfg,
           (t.description.empty() ? t.tool_name : t.description);
       spec.input_schema = t.input_schema;
       spec.requires_approval = t.requires_approval;
+      spec.is_mutating = t.is_mutating;
       const std::string raw_name = t.tool_name;
       registry.Register(
           std::move(spec),
           [client, raw_name](const nlohmann::json& args,
                              const ToolContext& ctx) -> ToolOutput {
-            return client->CallTool(raw_name, args, ctx.is_cancelled);
+            return client->CallTool(raw_name, args, ctx.is_cancelled,
+                                    ctx.register_secret);
           });
     }
   }
@@ -780,6 +853,8 @@ void McpManager::ShutdownAll() {
   }
   clients_.clear();
   last_configs_.clear();
+  last_sync_had_error_ = false;
+  last_sync_time_ = {};
 }
 
 }  // namespace orgness::llm

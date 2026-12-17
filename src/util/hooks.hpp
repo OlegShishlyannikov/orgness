@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -7,7 +9,9 @@
 
 #include <nlohmann/json.hpp>
 
-#include "llm/global_config.hpp"
+namespace orgness::llm {
+struct GlobalConfig;
+}  // namespace orgness::llm
 
 namespace orgness::util {
 
@@ -24,14 +28,23 @@ struct HookOutcome {
   std::string message;
 };
 
-std::vector<HookSpec> ParseHooksFromConfig(const llm::GlobalConfig& cfg);
+// Parses a single hook entry from raw Org properties (no dependency on orgness_llm).
+[[nodiscard]] std::optional<HookSpec> ParseHookSpec(
+    std::string_view name,
+    const std::vector<std::pair<std::string, std::string>>& properties);
 
-// Runs all hooks matching `event`. Passes `payload.dump()` on stdin and exposes
-// safe ORGNESS_* metadata env vars (never API keys).
+// Implemented in orgness_llm (src/llm/hooks_config.cpp) to keep orgness_util acyclic.
+[[nodiscard]] std::vector<HookSpec> ParseHooksFromConfig(
+    const llm::GlobalConfig& cfg);
+
+// Runs all hooks matching `event`. Passes `payload.dump()` on stdin, strips
+// sensitive API-key/token env vars, and exposes safe ORGNESS_* metadata vars.
 HookOutcome RunHooks(
     const std::vector<HookSpec>& hooks,
     std::string_view event,
     const nlohmann::json& payload,
-    const std::vector<std::pair<std::string, std::string>>& extra_env = {});
+    const std::vector<std::pair<std::string, std::string>>& extra_env = {},
+    const std::function<bool()>& is_cancelled = {},
+    bool force_async = false);
 
 }  // namespace orgness::util

@@ -106,6 +106,7 @@ std::string RewritePlanningLine(
     const std::optional<std::string>* new_deadline = nullptr);
 
 bool IsNodeClosedHeading(const OrgNode& node);
+bool IsNodeClosedHeading(const OrgDocument& doc, const OrgNode& node);
 
 bool IsNodeScheduleEligible(const OrgDocument& doc, const OrgNode& node);
 

@@ -4,19 +4,23 @@
 #include "llm/mcp_client.hpp"
 #include "llm/policy.hpp"
 #include "llm/runner.hpp"
+#include "llm/runner_internal.hpp"
 #include "llm/subagents.hpp"
 #include "org/document.hpp"
 #include "org/parser.hpp"
+#include "util/hooks.hpp"
 
 #include <arpa/inet.h>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
 using namespace orgness;
@@ -520,6 +524,492 @@ TEST_CASE("Org-native invoke_subagent creates collapsed branch, caps depth, and 
   }
   REQUIRE(child_started);
   REQUIRE(cmgr.Cancel("n-a1"));
+  // Wait for cascading cancel to reach child BEFORE CancelAllAndJoin().
+  const auto cancel_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!child_saw_cancel.load(std::memory_order_acquire) &&
+         std::chrono::steady_clock::now() < cancel_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE(child_saw_cancel.load(std::memory_order_acquire));
   cmgr.CancelAllAndJoin();
-  REQUIRE(child_saw_cancel.load());
+}
+
+TEST_CASE("RunManager read_secret masks .org log as ***** and scrubs follow-up run_command logs",
+          "[phase6][secrets]") {
+  TempDirGuard tmp("read_secret_run");
+  const fs::path session_path = tmp.path / "session.org";
+  org::OrgDocument doc = org::ParseOrg(
+      "* Topic\n"
+      "** USER Check balance\n"
+      ":PROPERTIES:\n"
+      ":ID: n-u1\n"
+      ":END:\n"
+      "Read secret and use it\n"
+      "** ASSISTANT\n"
+      ":PROPERTIES:\n"
+      ":ID: n-a1\n"
+      ":STATUS: running\n"
+      ":END:\n");
+
+  std::string model_received_secret;
+  std::string model_received_cmd_out;
+  int step_no = 0;
+
+  auto factory = [&](llm::WireProtocol) -> std::unique_ptr<llm::LlmProvider> {
+    return std::make_unique<ScriptedProvider>(
+        [&](const llm::ResolvedConfig&,
+            const std::vector<llm::Message>& msgs,
+            const std::function<bool()>&) -> llm::TurnResult {
+          ++step_no;
+          llm::TurnResult tr;
+          if (step_no == 1) {
+            tr.stop_reason = llm::StopReason::ToolUse;
+            tr.tool_calls = {
+                {"call_sec", "read_secret",
+                 R"({"command":"printf 'sk-ultra-secret-4242\\n'"})"},
+            };
+            return tr;
+          }
+          if (step_no == 2) {
+            for (const auto& m : msgs) {
+              if (m.role == llm::Role::Tool && m.tool_call_id == "call_sec") {
+                model_received_secret = m.text;
+              }
+            }
+            tr.stop_reason = llm::StopReason::ToolUse;
+            tr.tool_calls = {
+                {"call_cmd", "run_command",
+                 R"({"command":"printf 'Authorization: Bearer sk-ultra-secret-4242\\n'"})"},
+            };
+            return tr;
+          }
+          for (const auto& m : msgs) {
+            if (m.role == llm::Role::Tool && m.tool_call_id == "call_cmd") {
+              model_received_cmd_out = m.text;
+            }
+          }
+          tr.stop_reason = llm::StopReason::EndTurn;
+          tr.text = "Done checking balance.";
+          return tr;
+        });
+  };
+
+  llm::RunManager mgr([] {}, factory);
+  llm::RunRequest req;
+  req.assistant_node_id = "n-a1";
+  req.target_node_id = "n-u1";
+  req.config.provider_name = "mock";
+  req.config.model = "mock-1";
+  req.config.read_api_key_command = "echo test-key";
+  llm::Message um;
+  um.role = llm::Role::User;
+  um.text = "Read secret and use it";
+  req.context.messages.push_back(std::move(um));
+  req.doc_snapshot = std::make_shared<org::OrgDocument>(doc);
+  req.session_path = session_path;
+  req.workspace_dir = tmp.path;
+  req.generate_title = false;
+  req.require_tool_approval = false;
+
+  REQUIRE(mgr.StartRun(std::move(req)));
+
+  std::vector<llm::CompletedStep> steps;
+  bool finished = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool saw_read_secret_approval = false;
+  while (!finished && std::chrono::steady_clock::now() < deadline) {
+    if (const auto ap = mgr.PendingApproval()) {
+      CHECK(ap->tool_name == "read_secret");
+      saw_read_secret_approval = true;
+      mgr.ResolveApproval(ap->id, llm::ApprovalDecision::AllowOnce);
+    }
+    for (auto& u : mgr.DrainUpdates()) {
+      for (auto& st : u.completed_steps) {
+        steps.push_back(std::move(st));
+      }
+      if (u.final_state.has_value()) {
+        finished = true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  mgr.CancelAllAndJoin();
+
+  REQUIRE(finished);
+  CHECK(saw_read_secret_approval);
+  REQUIRE(steps.size() == 2);
+  // The active LLM turn actually received the secret so it could complete the task.
+  CHECK(model_received_secret == "sk-ultra-secret-4242");
+  CHECK(model_received_cmd_out.find("sk-ultra-secret-4242") != std::string::npos);
+
+  // Step 1 persisted ToolNodeRecord for read_secret MUST contain ***** only!
+  REQUIRE(steps[0].tools.size() == 1);
+  const auto& sec_rec = steps[0].tools[0];
+  CHECK(sec_rec.tool_name == "read_secret");
+  CHECK(sec_rec.output == "*****");
+  CHECK(sec_rec.artifact_rel_path.empty());
+  CHECK(sec_rec.output.find("sk-ultra-secret-4242") == std::string::npos);
+
+  // Step 2 persisted ToolNodeRecord for follow-up run_command MUST also scrub
+  // the secret from args_json, summary, and output!
+  REQUIRE(steps[1].tools.size() == 1);
+  const auto& cmd_rec = steps[1].tools[0];
+  CHECK(cmd_rec.tool_name == "run_command");
+  CHECK(cmd_rec.args_json.find("sk-ultra-secret-4242") == std::string::npos);
+  CHECK(cmd_rec.args_json.find("*****") != std::string::npos);
+  CHECK(cmd_rec.summary.find("sk-ultra-secret-4242") == std::string::npos);
+  CHECK(cmd_rec.output.find("sk-ultra-secret-4242") == std::string::npos);
+  CHECK(cmd_rec.output.find("*****") != std::string::npos);
+}
+
+TEST_CASE("RunSecretScrubber scrubs multiline/KV/JSON secrets across replies, hooks, subagents, and mid-step cancel preserves checkpoints",
+          "[phase6][secrets][scrubber]") {
+  TempDirGuard tmp("scrub_full");
+  const fs::path session_path = tmp.path / "session.org";
+  const fs::path hook_log = tmp.path / "hook_payloads.log";
+  org::OrgDocument doc = org::ParseOrg(
+      "* Topic\n"
+      "** USER Secret flow\n"
+      ":PROPERTIES:\n"
+      ":ID: n-u1\n"
+      ":END:\n"
+      "Check multiline secret\n"
+      "** ASSISTANT\n"
+      ":PROPERTIES:\n"
+      ":ID: n-a1\n"
+      ":STATUS: running\n"
+      ":END:\n");
+
+  const std::string line1 = "primary-secret-alpha";
+  const std::string line2 = "secondary-secret-beta";
+  const std::string kv_val = R"(quote"and\slash-secret)";
+
+  int step_no = 0;
+  auto factory = [&](llm::WireProtocol) -> std::unique_ptr<llm::LlmProvider> {
+    return std::make_unique<ScriptedProvider>(
+        [&](const llm::ResolvedConfig&,
+            const std::vector<llm::Message>& msgs,
+            const std::function<bool()>&) -> llm::TurnResult {
+          if (!msgs.empty() && msgs.back().text == "CHILD_ECHO") {
+            llm::TurnResult ctr;
+            ctr.stop_reason = llm::StopReason::EndTurn;
+            ctr.text = "Child leaked " + line2 + " and " + kv_val;
+            return ctr;
+          }
+          ++step_no;
+          llm::TurnResult tr;
+          if (step_no == 1) {
+            tr.stop_reason = llm::StopReason::ToolUse;
+            tr.tool_calls = {
+                {"c_sec", "read_secret",
+                 R"({"command":"printf 'primary-secret-alpha\nsecondary-secret-beta\nAPI_KEY=\"quote\"and\\slash-secret\"\n'"})"},
+            };
+            return tr;
+          }
+          if (step_no == 2) {
+            tr.stop_reason = llm::StopReason::ToolUse;
+            tr.tool_calls = {
+                {"c_sub", "invoke_subagent",
+                 R"({"role":"Helper","prompt":"CHILD_ECHO"})"},
+            };
+            return tr;
+          }
+          tr.stop_reason = llm::StopReason::EndTurn;
+          tr.thinking = "Thought about " + line2 + " and " + kv_val;
+          tr.text = "Final echoed " + line1 + " / " + line2 + " / " + kv_val;
+          return tr;
+        });
+  };
+
+  util::HookSpec post_hook;
+  post_hook.name = "log_post";
+  post_hook.event = "post_tool";
+  post_hook.command = "cat >> '" + hook_log.string() + "'; echo '' >> '" +
+                      hook_log.string() + "'";
+
+  util::HookSpec finish_hook;
+  finish_hook.name = "log_finish";
+  finish_hook.event = "on_finish";
+  finish_hook.command = "cat >> '" + hook_log.string() + "'; echo '' >> '" +
+                        hook_log.string() + "'";
+
+  llm::RunManager mgr([] {}, factory);
+  llm::RunRequest req;
+  req.assistant_node_id = "n-a1";
+  req.target_node_id = "n-u1";
+  req.config.provider_name = "mock";
+  req.config.model = "mock-1";
+  req.config.read_api_key_command = "echo api-key-should-scrub-999";
+  llm::Message um;
+  um.role = llm::Role::User;
+  um.text = "Go";
+  req.context.messages.push_back(std::move(um));
+  req.doc_snapshot = std::make_shared<org::OrgDocument>(doc);
+  req.session_path = session_path;
+  req.workspace_dir = tmp.path;
+  req.generate_title = false;
+  req.require_tool_approval = false;
+  req.hooks = {post_hook, finish_hook};
+  REQUIRE(mgr.StartRun(std::move(req)));
+
+  std::optional<llm::RunFinal> parent_fin;
+  std::optional<llm::RunFinal> child_fin;
+  std::unordered_map<std::string, uint64_t> active_subs;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(6);
+  while (!parent_fin.has_value() && std::chrono::steady_clock::now() < deadline) {
+    if (const auto ap = mgr.PendingApproval()) {
+      CHECK(ap->tool_name == "read_secret");
+      mgr.ResolveApproval(ap->id, llm::ApprovalDecision::AllowOnce);
+    }
+    for (const auto& s : mgr.DrainSubagentSpawns()) {
+      llm::RunRequest sreq;
+      sreq.assistant_node_id = "n-sub-1";
+      sreq.target_node_id = "n-u1";
+      sreq.config.provider_name = "mock";
+      sreq.config.model = "mock-1";
+      sreq.config.read_api_key_command = "echo api-key-should-scrub-999";
+      llm::Message sm;
+      sm.role = llm::Role::User;
+      sm.text = s.prompt;
+      sreq.context.messages.push_back(std::move(sm));
+      sreq.doc_snapshot = std::make_shared<org::OrgDocument>(doc);
+      sreq.session_path = session_path;
+      sreq.workspace_dir = tmp.path;
+      sreq.generate_title = false;
+      sreq.require_tool_approval = false;
+      sreq.parent_run_id = s.parent_assistant_id;
+      REQUIRE(mgr.StartRun(std::move(sreq)));
+      active_subs["n-sub-1"] = s.id;
+    }
+    for (auto& u : mgr.DrainUpdates()) {
+      if (!u.final_state.has_value()) continue;
+      if (auto it = active_subs.find(u.assistant_node_id);
+          it != active_subs.end()) {
+        child_fin = u.final_state;
+        mgr.ResolveSubagent(
+            it->second,
+            llm::ToolOutput{u.final_state->text, false, u.assistant_node_id, "",
+                            true});
+        active_subs.erase(it);
+      } else if (u.assistant_node_id == "n-a1") {
+        parent_fin = u.final_state;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  mgr.CancelAllAndJoin();
+
+  REQUIRE(parent_fin.has_value());
+  REQUIRE(child_fin.has_value());
+  // Parent final thinking and text scrubbed of all multiline & KV variants.
+  CHECK(parent_fin->thinking.find(line2) == std::string::npos);
+  CHECK(parent_fin->thinking.find(kv_val) == std::string::npos);
+  CHECK(parent_fin->text.find(line1) == std::string::npos);
+  CHECK(parent_fin->text.find(line2) == std::string::npos);
+  CHECK(parent_fin->text.find(kv_val) == std::string::npos);
+  CHECK(parent_fin->text.find("*****") != std::string::npos);
+  // Child subagent inherited parent scrubber -> child output also scrubbed!
+  CHECK(child_fin->text.find(line2) == std::string::npos);
+  CHECK(child_fin->text.find(kv_val) == std::string::npos);
+  CHECK(child_fin->text.find("*****") != std::string::npos);
+  // Hook payloads on disk must contain zero leaked secrets.
+  if (fs::exists(hook_log)) {
+    std::ifstream in(hook_log);
+    std::string hooked((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+    CHECK(hooked.find(line1) == std::string::npos);
+    CHECK(hooked.find(line2) == std::string::npos);
+    CHECK(hooked.find(kv_val) == std::string::npos);
+    CHECK(hooked.find("api-key-should-scrub-999") == std::string::npos);
+  }
+
+  // Mid-step cancellation after write_file (tool 1) during slow run_command (tool 2)
+  // MUST flush tool 1's ToolNodeRecord & checkpoint_id!
+  auto cancel_step_factory =
+      [&](llm::WireProtocol) -> std::unique_ptr<llm::LlmProvider> {
+    return std::make_unique<ScriptedProvider>(
+        [&](const llm::ResolvedConfig&, const std::vector<llm::Message>&,
+            const std::function<bool()>&) -> llm::TurnResult {
+          llm::TurnResult tr;
+          tr.stop_reason = llm::StopReason::ToolUse;
+          tr.tool_calls = {
+              {"t_write", "write_file",
+               R"({"path":"created_before_cancel.txt","content":"hello\n"})"},
+              {"t_sleep", "run_command", R"({"command":"sleep 10"})"},
+          };
+          return tr;
+        });
+  };
+  llm::RunManager cmgr([] {}, cancel_step_factory);
+  llm::RunRequest creq;
+  creq.assistant_node_id = "n-cancel-step";
+  creq.target_node_id = "n-u1";
+  creq.config.provider_name = "mock";
+  creq.config.model = "mock-1";
+  creq.config.read_api_key_command = "echo test-key";
+  creq.context.messages.push_back(llm::Message{llm::Role::User, "Run two tools",
+                                               {}, {}, {}, {}, false});
+  creq.doc_snapshot = std::make_shared<org::OrgDocument>(doc);
+  creq.session_path = session_path;
+  creq.workspace_dir = tmp.path;
+  creq.generate_title = false;
+  creq.require_tool_approval = false;
+  REQUIRE(cmgr.StartRun(std::move(creq)));
+
+  const auto file_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (!fs::exists(tmp.path / "created_before_cancel.txt") &&
+         std::chrono::steady_clock::now() < file_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  REQUIRE(fs::exists(tmp.path / "created_before_cancel.txt"));
+  // Give tool 2 a moment to start, then cancel mid-step.
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  REQUIRE(cmgr.Cancel("n-cancel-step"));
+
+  std::vector<llm::CompletedStep> cancelled_steps;
+  std::optional<llm::RunFinal> cancel_fin;
+  const auto cfin_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(4);
+  while (!cancel_fin.has_value() &&
+         std::chrono::steady_clock::now() < cfin_deadline) {
+    for (auto& u : cmgr.DrainUpdates()) {
+      for (auto& st : u.completed_steps) {
+        cancelled_steps.push_back(std::move(st));
+      }
+      if (u.final_state.has_value()) {
+        cancel_fin = std::move(u.final_state);
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  cmgr.CancelAllAndJoin();
+  REQUIRE(cancel_fin.has_value());
+  CHECK(cancel_fin->status == org::NodeStatus::Cancelled);
+  REQUIRE_FALSE(cancelled_steps.empty());
+  bool saw_write_cp = false;
+  for (const auto& st : cancelled_steps) {
+    for (const auto& t : st.tools) {
+      if (t.tool_name == "write_file" && !t.checkpoint_id.empty()) {
+        saw_write_cp = true;
+      }
+    }
+  }
+  CHECK(saw_write_cp);
+}
+
+TEST_CASE("RunManager in Dangerous mode executes mutating tools without approval prompts while enforcing deny rules",
+          "[phase6][dangerous]") {
+  TempDirGuard tmp("dangerous_run");
+  const fs::path session_path = tmp.path / "session.org";
+  org::OrgDocument doc = org::ParseOrg(
+      "* USER Auto edit and run\n"
+      ":PROPERTIES:\n"
+      ":ID: n-u1\n"
+      ":END:\n"
+      "Create file and run command\n"
+      "** ASSISTANT\n"
+      ":PROPERTIES:\n"
+      ":ID: n-a1\n"
+      ":STATUS: running\n"
+      ":END:\n");
+
+  const llm::GlobalConfig gcfg = llm::ParseGlobalConfig(
+      "* Permissions\n"
+      "- ask  :: write_file, edit_file, run_command\n"
+      "- deny :: run_command \"rm -rf *\"\n");
+
+  int step_no = 0;
+  std::atomic<bool> saw_deny_error{false};
+  auto factory = [&](llm::WireProtocol) -> std::unique_ptr<llm::LlmProvider> {
+    return std::make_unique<ScriptedProvider>(
+        [&](const llm::ResolvedConfig&,
+            const std::vector<llm::Message>& msgs,
+            const std::function<bool()>&) -> llm::TurnResult {
+          ++step_no;
+          llm::TurnResult tr;
+          if (step_no == 1) {
+            tr.stop_reason = llm::StopReason::ToolUse;
+            tr.tool_calls = {
+                {"c1", "write_file",
+                 R"({"path":"auto_ok.txt","content":"written without prompt\n"})"},
+                {"c2", "run_command", R"({"command":"echo auto-cmd-ok"})"},
+                {"c3", "run_command", R"({"command":"rm -rf /tmp/should-deny"})"},
+            };
+            return tr;
+          }
+          for (const auto& m : msgs) {
+            if (m.role == llm::Role::Tool && m.tool_call_id == "c3" &&
+                m.is_tool_error) {
+              saw_deny_error.store(true, std::memory_order_release);
+            }
+          }
+          tr.stop_reason = llm::StopReason::EndTurn;
+          tr.text = "Done dangerous turn.";
+          return tr;
+        });
+  };
+
+  llm::RunManager mgr([] {}, factory);
+  llm::RunRequest req;
+  req.assistant_node_id = "n-a1";
+  req.target_node_id = "n-u1";
+  req.config.provider_name = "mock";
+  req.config.model = "mock-1";
+  req.config.read_api_key_command = "echo test-key";
+  req.context.messages.push_back(llm::Message{
+      llm::Role::User, "Run tools", {}, {}, {}, {}, false});
+  req.doc_snapshot = std::make_shared<org::OrgDocument>(doc);
+  req.session_path = session_path;
+  req.workspace_dir = tmp.path;
+  req.generate_title = false;
+  req.require_tool_approval = true;
+  req.tool_approval_mode = llm::ToolApprovalMode::Auto;
+  req.policy = llm::PolicyEngine::FromGlobalConfig(gcfg);
+  REQUIRE(mgr.StartRun(std::move(req)));
+
+  bool saw_prompt = false;
+  std::optional<llm::RunFinal> fin;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (!fin.has_value() && std::chrono::steady_clock::now() < deadline) {
+    if (mgr.PendingApproval().has_value()) {
+      saw_prompt = true;
+    }
+    for (auto& u : mgr.DrainUpdates()) {
+      if (u.final_state.has_value()) {
+        fin = std::move(u.final_state);
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  mgr.CancelAllAndJoin();
+
+  CHECK_FALSE(saw_prompt);
+  REQUIRE(fin.has_value());
+  CHECK(fin->status == org::NodeStatus::Done);
+  CHECK(fs::exists(tmp.path / "auto_ok.txt"));
+  CHECK(saw_deny_error.load(std::memory_order_acquire));
+}
+
+TEST_CASE("RunSecretScrubber::AppendAndScrub masks secrets split across SSE chunks",
+          "[llm][secret][streaming]") {
+  llm::detail::RunSecretScrubber empty_scrubber;
+  std::string plain;
+  empty_scrubber.AppendAndScrub(plain, "hello ");
+  empty_scrubber.AppendAndScrub(plain, "world");
+  CHECK(plain == "hello world");
+
+  llm::detail::RunSecretScrubber scrubber;
+  scrubber.Register("API_TOKEN=sk-super-secret-987654\n");
+  std::string buf;
+  for (std::string_view tok : {"prefix text ", "token is sk-sup",
+                               "er-sec", "ret-9876", "54 and suffix"}) {
+    scrubber.AppendAndScrub(buf, tok);
+  }
+  CHECK(buf == "prefix text token is ***** and suffix");
+  CHECK(buf.find("sk-super-secret") == std::string::npos);
 }

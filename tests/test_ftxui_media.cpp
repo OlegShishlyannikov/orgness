@@ -9,6 +9,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "test_temp_dir.hpp"
+
 #include "ftxui-kitty/screen/screen.hpp"
 #include "ftxui-org/media.hpp"
 #include "ftxui-org/org_view.hpp"
@@ -167,9 +169,8 @@ TEST_CASE("OrgViewModel inserts sliced media rows, skips on arrows, and folds",
 
 TEST_CASE("MediaManager decodes static PNG and autoplaying looped MP4 via FFmpeg",
           "[ftxui-org][media][ffmpeg]") {
-  const auto tmp = std::filesystem::temp_directory_path() / "orgness_media_test";
-  std::filesystem::remove_all(tmp);
-  std::filesystem::create_directories(tmp);
+  orgness::test::ScopedTempDir tmp_guard("media");
+  const auto& tmp = tmp_guard.path;
   const auto png_path = tmp / "sample.png";
   const auto gif_path = tmp / "anim.gif";
   const auto mp4_path = tmp / "clip.mp4";
@@ -277,16 +278,13 @@ TEST_CASE("MediaManager decodes static PNG and autoplaying looped MP4 via FFmpeg
 
   mgr.OnVisibleChanged({});
   mgr.Shutdown();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST_CASE("Artifact attach helpers copy uniquely, reuse in-place, and validate PNG",
           "[org][media][artifacts]") {
   using namespace orgness::org;
-  const auto tmp =
-      std::filesystem::temp_directory_path() / "orgness_artifacts_test";
-  std::filesystem::remove_all(tmp);
-  std::filesystem::create_directories(tmp);
+  orgness::test::ScopedTempDir tmp_guard("artifacts");
+  const auto& tmp = tmp_guard.path;
   const auto session = tmp / "notes.org";
   const auto src = tmp / "shot.png";
   const std::string fake_png = std::string("\x89PNG\r\n\x1a\n", 8) + "payload";

@@ -30,6 +30,8 @@ enum class TextKey {
 
   // Approval modal
   ApprovalTitlePrefix,
+  ApprovalHint,
+  ApprovalArgsHeading,
 
   // Question modal
   QuestionTitle,
@@ -51,8 +53,6 @@ enum class TextKey {
   NoteSessionSwitchedPrefix,
 
   // Schedule modal
-  SchedTitle,
-  SchedDeadlineTitle,
   SchedTabScheduled,
   SchedTabDeadline,
   SchedWeekdays,
@@ -82,8 +82,6 @@ enum class TextKey {
   ProfileClearOption,
   NoteProfileSetPrefix,
   NoteProfileCleared,
-  NoteRecoveredStalePrefix,
-  NoteRecoveredStaleSuffix,
 
   // Footer
   FooterEdit,
@@ -95,6 +93,7 @@ enum class TextKey {
   FooterNarrowHint,
   FooterFilter,
   FooterPlanMode,
+  FooterDangerousMode,
   FooterSchedPrefix,
   FooterSchedDue,
   FooterDeadlineUrgent,
@@ -126,13 +125,13 @@ enum class TextKey {
   SummaryDefaultTitle,
   NotePlanModeOn,
   NotePlanModeOff,
+  NoteDangerousModeOn,
+  NoteDangerousModeOff,
   NoteNoCheckpoint,
   NoteRevertedPrefix,
   RevertConflictTitle,
   RevertConflictPrompt,
   BtnOverwrite,
-  NoteSkippedOverduePrefix,
-  NoteSkippedOverdueSuffix,
   NoteCancelRunningLlm,
   NoteCannotDeleteSystem,
   NoteSubtreeContainsSystem,
@@ -151,6 +150,26 @@ enum class TextKey {
   NoteLlmError,
   NoteInvalidPropertyKey,
   NotePropertyHint,
+  NoteMultipleRunsCancelHint,
+
+  // Undo-tree visualizer
+  UndoTreeTitle,
+  UndoTreeNodesWord,
+  UndoTreeBranchesWord,
+  UndoTreeDiffVsParent,
+  UndoTreeDiffVsEntry,
+  UndoTreeDiffVsSaved,
+  UndoTreeDiffEmpty,
+  UndoTreeHint,
+  UndoTreeRegisterStorePrompt,
+  UndoTreeRegisterJumpPrompt,
+  UndoTreeRegisterStoredPrefix,
+  UndoTreeRegisterNotSet,
+  UndoTreeJumpedSaved,
+  UndoTreeNoSaved,
+  UndoTreePruned,
+  UndoTreePruneProtected,
+  UndoTreeBranchHintSuffix,
 };
 
 std::string_view LangCode(Lang lang);

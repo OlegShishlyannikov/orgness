@@ -33,6 +33,10 @@
 
 namespace orgness::llm {
 
+namespace detail {
+class RunSecretScrubber;
+}  // namespace detail
+
 enum class ApprovalDecision {
   AllowOnce,
   AllowSession,
@@ -47,6 +51,7 @@ struct ApprovalRequest {
   std::string summary;
   std::vector<std::string> preview_lines;
   std::string workspace_dir;
+  std::string arguments_json;
 };
 
 struct RunRequest {
@@ -124,6 +129,7 @@ class RunManager {
   std::vector<SubagentRequest> DrainSubagentSpawns();
   void ResolveSubagent(uint64_t id, ToolOutput output);
   bool Cancel(std::string_view assistant_node_id);
+  bool CancelOnlyActive();
   bool IsRunning(std::string_view assistant_node_id) const;
   size_t ActiveCount() const;
   void CancelAllAndJoin();
@@ -143,6 +149,7 @@ class RunManager {
     std::optional<RunFinal> final_state;
     bool finished = false;
     std::chrono::steady_clock::time_point last_wakeup{};
+    std::shared_ptr<detail::RunSecretScrubber> scrubber;
     std::thread worker;
   };
 
@@ -194,6 +201,9 @@ class RunManager {
                              const std::function<bool()>& is_cancelled);
   void WorkerMain(ActiveRun* run, RunRequest req);
   void Notify(ActiveRun* run, bool immediate);
+  void WakeAllWaiters();
+
+  friend class RunWorker;
 
   std::function<void()> on_wakeup_;
   ProviderFactory provider_factory_;

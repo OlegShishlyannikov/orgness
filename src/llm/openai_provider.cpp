@@ -152,7 +152,8 @@ class OpenAiProvider final : public LlmProvider {
       }
       req.body = BuildOpenAiRequestJson(config, system_prompt, messages, tools,
                                         include_stream_options)
-                     .dump();
+                     .dump(-1, ' ', false,
+                           nlohmann::json::error_handler_t::replace);
 
       TurnResult result;
       std::map<int, ToolCall> pending_calls;

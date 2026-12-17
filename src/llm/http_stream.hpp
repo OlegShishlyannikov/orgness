@@ -30,6 +30,10 @@ struct HttpResponse {
   int attempts = 1;
 };
 
+// Process-wide single-init guard for libcurl (safe to call from main() and any
+// HTTP worker; guarantees curl_global_init() executes exactly once).
+void EnsureCurlGlobalInitialized();
+
 HttpResponse HttpPostSse(
     const HttpRequest& req,
     const std::function<bool()>& cancelled,

@@ -1,6 +1,7 @@
 #include "llm/bg_process.hpp"
 
 #include "llm/sandbox.hpp"
+#include "util/subprocess.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -27,23 +28,42 @@ void AppendBounded(std::string& buf, std::string_view chunk) {
   }
 }
 
-void TerminateEntry(BgProcessManager* /*unused*/, pid_t pid) {
-  if (pid <= 0) {
+}  // namespace
+
+void BgProcessManager::TerminateEntry(Entry& entry) {
+  if (entry.pid <= 0) {
     return;
   }
-  (void)::kill(-pid, SIGTERM);
-  for (int i = 0; i < 10; ++i) {
-    int st = 0;
-    const pid_t w = ::waitpid(pid, &st, WNOHANG);
-    if (w == pid || (w < 0 && errno == ECHILD)) {
+  {
+    const std::lock_guard<std::mutex> lk(entry.sig_mu);
+    if (!entry.running.load(std::memory_order_acquire)) {
       return;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    (void)::kill(-entry.pid, SIGTERM);
+    (void)::kill(entry.pid, SIGTERM);
   }
-  (void)::kill(-pid, SIGKILL);
+  {
+    std::unique_lock<std::mutex> lk(entry.mu);
+    if (entry.exit_cv.wait_for(lk, std::chrono::milliseconds(200),
+                               [&] { return entry.reaped; })) {
+      return;
+    }
+  }
+  {
+    const std::lock_guard<std::mutex> lk(entry.sig_mu);
+    if (entry.running.load(std::memory_order_acquire)) {
+      (void)::kill(-entry.pid, SIGKILL);
+      (void)::kill(entry.pid, SIGKILL);
+    }
+  }
 }
 
-}  // namespace
+void BgProcessManager::JoinEntry(Entry& entry) {
+  const std::lock_guard<std::mutex> lk(entry.join_mu);
+  if (entry.reader.joinable()) {
+    entry.reader.join();
+  }
+}
 
 BgProcessManager::~BgProcessManager() {
   StopAll();
@@ -76,13 +96,18 @@ std::string BgProcessManager::Start(const fs::path& workspace_dir,
   for (auto& a : argv) c_argv.push_back(a.data());
   c_argv.push_back(nullptr);
 
+  std::vector<std::string> env_storage =
+      util::BuildFilteredEnv(/*strip_sensitive=*/true);
+  std::vector<char*> c_envp;
+  c_envp.reserve(env_storage.size() + 1);
+  for (auto& e : env_storage) c_envp.push_back(e.data());
+  c_envp.push_back(nullptr);
+
   int pipe_fds[2] = {-1, -1};
-  if (::pipe(pipe_fds) != 0) {
-    if (error_out) *error_out = "pipe() failed";
+  if (::pipe2(pipe_fds, O_CLOEXEC) != 0) {
+    if (error_out) *error_out = "pipe2() failed";
     return {};
   }
-  (void)::fcntl(pipe_fds[0], F_SETFD, FD_CLOEXEC);
-  (void)::fcntl(pipe_fds[1], F_SETFD, FD_CLOEXEC);
 
   const pid_t pid = ::fork();
   if (pid < 0) {
@@ -93,6 +118,7 @@ std::string BgProcessManager::Start(const fs::path& workspace_dir,
   }
   if (pid == 0) {
     (void)::setpgid(0, 0);
+    ::signal(SIGPIPE, SIG_DFL);
     const int devnull = ::open("/dev/null", O_RDONLY);
     if (devnull >= 0) {
       (void)::dup2(devnull, STDIN_FILENO);
@@ -103,7 +129,7 @@ std::string BgProcessManager::Start(const fs::path& workspace_dir,
     ::close(pipe_fds[0]);
     ::close(pipe_fds[1]);
     if (::chdir(cwd.c_str()) != 0) _exit(126);
-    ::execv(c_argv[0], c_argv.data());
+    ::execve(c_argv[0], c_argv.data(), c_envp.data());
     _exit(127);
   }
   ::close(pipe_fds[1]);
@@ -113,13 +139,14 @@ std::string BgProcessManager::Start(const fs::path& workspace_dir,
   {
     const std::lock_guard<std::mutex> lock(mu_);
     entry->id = "bg-" + std::to_string(next_id_++);
-    entry->command = command;
-    entry->pid = pid;
-    entry->running.store(true, std::memory_order_release);
-    procs_.emplace(entry->id, entry);
   }
+  entry->command = command;
+  entry->pid = pid;
+  entry->running.store(true, std::memory_order_release);
 
   const int read_fd = pipe_fds[0];
+  // Construct reader BEFORE publishing `entry` in `procs_` so concurrent
+  // Stop()/StopAll() never races with std::thread assignment.
   entry->reader = std::thread([entry, read_fd]() {
     char buf[4096];
     while (true) {
@@ -137,15 +164,36 @@ std::string BgProcessManager::Start(const fs::path& workspace_dir,
       }
     }
     ::close(read_fd);
+    // Block until exit without reaping first (WNOWAIT), then atomically mark
+    // running=false and reap under sig_mu so TerminateEntry can never signal a
+    // recycled PID or race with waitpid.
+    siginfo_t si{};
+    while (::waitid(P_PID, static_cast<id_t>(entry->pid), &si,
+                    WEXITED | WNOWAIT) < 0 &&
+           errno == EINTR) {
+    }
     int st = 0;
-    while (::waitpid(entry->pid, &st, 0) < 0 && errno == EINTR) {
+    {
+      const std::lock_guard<std::mutex> sig_lk(entry->sig_mu);
+      entry->running.store(false, std::memory_order_release);
+      while (::waitpid(entry->pid, &st, 0) < 0 && errno == EINTR) {
+      }
     }
     const int code = WIFEXITED(st)
                          ? WEXITSTATUS(st)
                          : (WIFSIGNALED(st) ? (128 + WTERMSIG(st)) : -1);
     entry->exit_code.store(code, std::memory_order_release);
-    entry->running.store(false, std::memory_order_release);
+    {
+      const std::lock_guard<std::mutex> lock(entry->mu);
+      entry->reaped = true;
+    }
+    entry->exit_cv.notify_all();
   });
+
+  {
+    const std::lock_guard<std::mutex> lock(mu_);
+    procs_.emplace(entry->id, entry);
+  }
 
   return entry->id;
 }
@@ -204,11 +252,9 @@ bool BgProcessManager::Stop(std::string_view id) {
     entry = it->second;
   }
   if (entry->running.load(std::memory_order_acquire)) {
-    TerminateEntry(this, entry->pid);
+    TerminateEntry(*entry);
   }
-  if (entry->reader.joinable()) {
-    entry->reader.join();
-  }
+  JoinEntry(*entry);
   return true;
 }
 
@@ -224,13 +270,11 @@ void BgProcessManager::StopAll() {
   }
   for (const auto& e : items) {
     if (e->running.load(std::memory_order_acquire)) {
-      TerminateEntry(this, e->pid);
+      TerminateEntry(*e);
     }
   }
   for (const auto& e : items) {
-    if (e->reader.joinable()) {
-      e->reader.join();
-    }
+    JoinEntry(*e);
   }
 }
 

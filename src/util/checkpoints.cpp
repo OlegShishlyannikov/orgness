@@ -1,6 +1,7 @@
 #include "util/checkpoints.hpp"
 
-#include "org/document.hpp"
+#include "util/atomic_fs.hpp"
+#include "util/reflect.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -10,8 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
-#include <fstream>
-#include <sstream>
+#include <vector>
 
 namespace orgness::util {
 
@@ -37,7 +37,7 @@ constexpr std::array<uint32_t, 64> kSha256K = {
     0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
 };
 
-uint32_t Rotr(uint32_t x, uint32_t n) {
+constexpr uint32_t Rotr(uint32_t x, uint32_t n) noexcept {
   return (x >> n) | (x << (32u - n));
 }
 
@@ -66,28 +66,13 @@ std::string MakeCheckpointId() {
   return buf;
 }
 
-bool ReadFileAll(const fs::path& p, std::string& out) {
-  std::ifstream in(p, std::ios::binary);
-  if (!in.is_open()) {
-    return false;
-  }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  out = ss.str();
-  return true;
-}
-
-bool IsSafeCheckpointId(std::string_view id) {
+bool IsSafeCheckpointId(std::string_view id) noexcept {
   if (id.empty() || id.size() > 64) {
     return false;
   }
-  for (char c : id) {
-    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-          (c >= '0' && c <= '9') || c == '-' || c == '_')) {
-      return false;
-    }
-  }
-  return true;
+  return std::ranges::all_of(id, [](char c) noexcept {
+    return IsAsciiAlnum(c) || c == '-' || c == '_';
+  });
 }
 
 }  // namespace
@@ -98,22 +83,14 @@ std::string Sha256Hex(std::string_view data) {
       0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
   };
   const uint64_t bit_len = static_cast<uint64_t>(data.size()) * 8u;
-  std::vector<uint8_t> msg(data.begin(), data.end());
-  msg.push_back(0x80u);
-  while ((msg.size() % 64u) != 56u) {
-    msg.push_back(0u);
-  }
-  for (int i = 7; i >= 0; --i) {
-    msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xffu));
-  }
 
-  std::array<uint32_t, 64> w{};
-  for (size_t off = 0; off < msg.size(); off += 64) {
+  auto process_block = [&](const uint8_t* blk) {
+    std::array<uint32_t, 64> w{};
     for (size_t i = 0; i < 16; ++i) {
-      w[i] = (static_cast<uint32_t>(msg[off + i * 4]) << 24) |
-             (static_cast<uint32_t>(msg[off + i * 4 + 1]) << 16) |
-             (static_cast<uint32_t>(msg[off + i * 4 + 2]) << 8) |
-             static_cast<uint32_t>(msg[off + i * 4 + 3]);
+      w[i] = (static_cast<uint32_t>(blk[i * 4]) << 24) |
+             (static_cast<uint32_t>(blk[i * 4 + 1]) << 16) |
+             (static_cast<uint32_t>(blk[i * 4 + 2]) << 8) |
+             static_cast<uint32_t>(blk[i * 4 + 3]);
     }
     for (size_t i = 16; i < 64; ++i) {
       const uint32_t s0 =
@@ -148,6 +125,30 @@ std::string Sha256Hex(std::string_view data) {
     h[5] += f;
     h[6] += g;
     h[7] += hh;
+  };
+
+  // Stream full 64-byte blocks in-place without duplicating the input buffer.
+  size_t off = 0;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(data.data());
+  while (off + 64 <= data.size()) {
+    process_block(bytes + off);
+    off += 64;
+  }
+
+  std::array<uint8_t, 128> tail{};
+  const size_t rem = data.size() - off;
+  for (size_t i = 0; i < rem; ++i) {
+    tail[i] = bytes[off + i];
+  }
+  tail[rem] = 0x80u;
+  const size_t total_tail = (rem < 56) ? 64 : 128;
+  for (int i = 0; i < 8; ++i) {
+    tail[total_tail - 8 + static_cast<size_t>(i)] =
+        static_cast<uint8_t>((bit_len >> ((7 - i) * 8)) & 0xffu);
+  }
+  process_block(tail.data());
+  if (total_tail == 128) {
+    process_block(tail.data() + 64);
   }
 
   char hex[65];
@@ -158,7 +159,7 @@ std::string Sha256Hex(std::string_view data) {
 }
 
 fs::path CheckpointsDirForSession(const fs::path& session_path) {
-  return org::ArtifactsDirForSession(session_path) / "checkpoints";
+  return ArtifactsDirForSession(session_path) / "checkpoints";
 }
 
 std::optional<std::string> SaveFileCheckpoint(
@@ -182,28 +183,28 @@ std::optional<std::string> SaveFileCheckpoint(
     return std::nullopt;
   }
   if (existed_before) {
-    const auto saved_blob =
-        org::WriteFileAtomicSimple(dir / "before.blob", before_bytes);
-    if (saved_blob.status != org::SaveStatus::Ok) {
+    const auto saved_blob = WriteFileAtomic(dir / "before.blob", before_bytes,
+                                            /*preserve_mode=*/false);
+    if (!saved_blob) {
       if (error_out) {
-        *error_out = saved_blob.error;
+        *error_out = saved_blob.error().message;
       }
       return std::nullopt;
     }
   }
-  nlohmann::json meta = {
-      {"id", id},
-      {"rel_path", std::string(rel_path)},
-      {"existed_before", existed_before},
-      {"sha256_before", existed_before ? Sha256Hex(before_bytes) : ""},
-      {"sha256_after", Sha256Hex(after_bytes)},
-      {"timestamp", UtcTimestampNow()},
+  const CheckpointMeta meta{
+      .id = id,
+      .rel_path = std::string(rel_path),
+      .existed_before = existed_before,
+      .sha256_before = existed_before ? Sha256Hex(before_bytes) : std::string{},
+      .sha256_after = Sha256Hex(after_bytes),
+      .timestamp = UtcTimestampNow(),
   };
-  const auto saved_meta =
-      org::WriteFileAtomicSimple(dir / "meta.json", meta.dump(2) + "\n");
-  if (saved_meta.status != org::SaveStatus::Ok) {
+  const auto saved_meta = WriteFileAtomic(
+      dir / "meta.json", ToJson(meta).dump(2) + "\n", /*preserve_mode=*/false);
+  if (!saved_meta) {
     if (error_out) {
-      *error_out = saved_meta.error;
+      *error_out = saved_meta.error().message;
     }
     return std::nullopt;
   }
@@ -219,22 +220,26 @@ std::optional<CheckpointMeta> LoadFileCheckpointMeta(
   const fs::path meta_path =
       CheckpointsDirForSession(session_path) / std::string(checkpoint_id) /
       "meta.json";
-  std::string raw;
-  if (!ReadFileAll(meta_path, raw)) {
+  const auto raw = ReadFileAll(meta_path);
+  if (!raw) {
     return std::nullopt;
   }
-  const auto j = nlohmann::json::parse(raw, nullptr, false);
+  const auto j = nlohmann::json::parse(*raw, nullptr, false);
   if (j.is_discarded() || !j.is_object()) {
     return std::nullopt;
   }
-  CheckpointMeta m;
-  m.id = j.value("id", std::string(checkpoint_id));
-  m.rel_path = j.value("rel_path", std::string{});
-  m.existed_before = j.value("existed_before", false);
-  m.sha256_before = j.value("sha256_before", std::string{});
-  m.sha256_after = j.value("sha256_after", std::string{});
-  m.timestamp = j.value("timestamp", std::string{});
-  if (m.rel_path.empty()) {
+  auto parsed = FromJson<CheckpointMeta>(j);
+  if (!parsed) {
+    return std::nullopt;
+  }
+  CheckpointMeta m = std::move(*parsed);
+  if (m.id.empty()) {
+    m.id = std::string(checkpoint_id);
+  }
+  // Security: reject tampered meta.json whose id escapes or disagrees with the
+  // requested checkpoint directory.
+  if (!IsSafeCheckpointId(m.id) || m.id != checkpoint_id ||
+      m.rel_path.empty()) {
     return std::nullopt;
   }
   return m;
@@ -248,32 +253,28 @@ RevertResult RevertFileCheckpoint(const fs::path& session_path,
   if (!meta.has_value()) {
     return {RevertResult::Status::Missing, {}, "checkpoint not found"};
   }
-  std::error_code ec;
-  const fs::path ws_canon = fs::weakly_canonical(workspace_dir, ec);
-  if (ec || ws_canon.empty()) {
+  const auto resolved = ResolveWithinWorkspace(
+      workspace_dir, meta->rel_path, /*allow_workspace_root=*/false);
+  if (!resolved) {
     return {RevertResult::Status::Error, meta->rel_path,
-            "invalid workspace directory"};
+            resolved.error().message};
   }
-  const fs::path target = (ws_canon / meta->rel_path).lexically_normal();
-  const fs::path rel_check = target.lexically_relative(ws_canon);
-  if (rel_check.empty() || rel_check.generic_string().starts_with("..")) {
-    return {RevertResult::Status::Error, meta->rel_path,
-            "checkpoint path escapes workspace"};
-  }
+  const fs::path& target = *resolved;
 
+  std::error_code ec;
   if (!force) {
     const bool exists_now = fs::exists(target, ec);
     if (!exists_now) {
       return {RevertResult::Status::Conflict, meta->rel_path,
               "file was deleted after model edit"};
     }
-    std::string cur_bytes;
-    if (!ReadFileAll(target, cur_bytes)) {
+    const auto cur_bytes = ReadFileAll(target);
+    if (!cur_bytes) {
       return {RevertResult::Status::Error, meta->rel_path,
               "cannot read current file"};
     }
     if (!meta->sha256_after.empty() &&
-        Sha256Hex(cur_bytes) != meta->sha256_after) {
+        Sha256Hex(*cur_bytes) != meta->sha256_after) {
       return {RevertResult::Status::Conflict, meta->rel_path,
               "file was modified after model edit"};
     }
@@ -285,22 +286,28 @@ RevertResult RevertFileCheckpoint(const fs::path& session_path,
       return {RevertResult::Status::Error, meta->rel_path,
               "failed to delete created file: " + ec.message()};
     }
-    return {RevertResult::Status::Ok, meta->rel_path, "deleted " + meta->rel_path};
+    return {RevertResult::Status::Ok, meta->rel_path,
+            "deleted " + meta->rel_path};
   }
 
   const fs::path blob_path =
-      CheckpointsDirForSession(session_path) / meta->id / "before.blob";
-  std::string before_bytes;
-  if (!ReadFileAll(blob_path, before_bytes)) {
+      CheckpointsDirForSession(session_path) / std::string(checkpoint_id) /
+      "before.blob";
+  const auto before_bytes = ReadFileAll(blob_path);
+  if (!before_bytes) {
     return {RevertResult::Status::Missing, meta->rel_path,
             "checkpoint snapshot blob missing"};
   }
-  if (!target.parent_path().empty()) {
-    fs::create_directories(target.parent_path(), ec);
+  if (!meta->sha256_before.empty() &&
+      Sha256Hex(*before_bytes) != meta->sha256_before) {
+    return {RevertResult::Status::Error, meta->rel_path,
+            "checkpoint snapshot integrity check failed (sha256_before mismatch)"};
   }
-  const auto saved = org::WriteFileAtomicSimple(target, before_bytes);
-  if (saved.status != org::SaveStatus::Ok) {
-    return {RevertResult::Status::Error, meta->rel_path, saved.error};
+  const auto saved = WriteFileAtomic(target, *before_bytes,
+                                     /*preserve_mode=*/true);
+  if (!saved) {
+    return {RevertResult::Status::Error, meta->rel_path,
+            saved.error().message};
   }
   return {RevertResult::Status::Ok, meta->rel_path,
           "restored " + meta->rel_path};

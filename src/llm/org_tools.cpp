@@ -1,6 +1,8 @@
 #include "llm/tools.hpp"
+#include "org/escape.hpp"
 #include "org/schedule.hpp"
 #include "org/sparse_filter.hpp"
+#include "util/text.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -448,8 +450,8 @@ ToolOutput ApplyOrgMutation(org::OrgDocument& doc,
     if (text.empty()) {
       return true;
     }
-    if (org::EqualsIgnoreCaseAscii(text, "clear") ||
-        org::EqualsIgnoreCaseAscii(text, "none")) {
+    if (util::EqualsIgnoreCaseAscii(text, "clear") ||
+        util::EqualsIgnoreCaseAscii(text, "none")) {
       is_clear = true;
       return true;
     }
@@ -520,19 +522,28 @@ ToolOutput ApplyOrgMutation(org::OrgDocument& doc,
           !parse_ts(req.deadline, clear_d, ts_d, err)) {
         return {err, true, req.title, "", true};
       }
-      if (!req.parent_id.empty() && !doc.Find(req.parent_id)) {
-        return {"parent node not found: " + req.parent_id, true, req.title, "",
-                true};
+      const org::OrgNode* parent = nullptr;
+      if (!req.parent_id.empty()) {
+        parent = doc.Find(req.parent_id);
+        if (!parent) {
+          return {"parent node not found: " + req.parent_id, true, req.title,
+                  "", true};
+        }
       }
       std::string full_title = req.title;
       if (!full_title.starts_with("TODO ") && !full_title.starts_with("DONE ")) {
         full_title = "TODO " + full_title;
       }
+      const int new_level = parent ? parent->level + 1 : 1;
+      const std::string safe_body =
+          req.body.empty() ? std::string{}
+                           : org::NestOrgBodyHeadings(req.body, new_level);
       const std::string new_id = org::AddChildNode(
-          doc, req.parent_id, org::NodeKind::Raw, full_title, req.body);
+          doc, req.parent_id, org::NodeKind::Raw, full_title, safe_body);
       if (new_id.empty()) {
         return {"failed to create TODO node", true, req.title, "", true};
       }
+      org::MaterializeNodeSubheadings(doc, new_id);
       if (ts_s.has_value()) {
         (void)org::SetNodeScheduled(doc, new_id, ts_s);
       }

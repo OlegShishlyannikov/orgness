@@ -106,10 +106,12 @@ TEST_CASE("i18n translations, months, relative durations, and help differ",
     const auto parsed = orgness::org::ParseOrg(*doc_str);
     CHECK(parsed.root_ids.size() >= 7);
     for (const char* token :
-         {"Alt+T", "Alt+G", "Alt+U", "Alt+R", "Alt+H", "Alt+S", "Alt+O",
-          "{SUMMARY}", "AGENTS.org", "memory.org", "config.org",
+         {"Alt+T", "Alt+G", "Alt+U", "Alt+Y", "Alt+Z", "Alt+R", "Alt+H",
+          "Alt+S", "Alt+O", "{SUMMARY}", "[ERROR]", ":ORGNESS_UNDO_TREE:",
+          "AGENTS.org", "memory.org", "config.org", "read_secret",
           "invoke_subagent", "ask_question", "web_fetch", "web_search",
-          "bg_output", "org_schedule", "bwrap", "/compact", "/grill-me"}) {
+          "bg_output", "org_schedule", "bwrap", "/compact", "/grill-me",
+          "tmux"}) {
       INFO("missing token in help: " << token);
       CHECK(doc_str->find(token) != std::string::npos);
     }

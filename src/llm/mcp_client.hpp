@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -48,6 +49,7 @@ struct McpDiscoveredTool {
   std::string description;
   nlohmann::json input_schema;
   bool requires_approval = true;
+  bool is_mutating = true;
 };
 
 std::vector<McpServerConfig> ParseMcpServerConfigs(const GlobalConfig& cfg);
@@ -64,27 +66,34 @@ class McpClient {
   bool Connect(std::string* error_out = nullptr);
   bool ListTools(std::vector<McpDiscoveredTool>& out,
                  std::string* error_out = nullptr);
-  ToolOutput CallTool(std::string_view tool_name,
-                      const nlohmann::json& arguments,
-                      const std::function<bool()>& is_cancelled = {});
+  ToolOutput CallTool(
+      std::string_view tool_name,
+      const nlohmann::json& arguments,
+      const std::function<bool()>& is_cancelled = {},
+      const std::function<void(std::string_view)>& register_secret = {});
   void Close();
 
   const McpServerConfig& Config() const { return cfg_; }
   bool IsConnected() const { return connected_.load(std::memory_order_acquire); }
 
  private:
-  bool SendJsonRpc(const nlohmann::json& req,
-                   nlohmann::json& resp_out,
-                   const std::function<bool()>& is_cancelled,
-                   std::string* error_out);
+  void CleanupChildLocked();
+  bool SendJsonRpc(
+      const nlohmann::json& req,
+      nlohmann::json& resp_out,
+      const std::function<bool()>& is_cancelled,
+      std::string* error_out,
+      const std::function<void(std::string_view)>& register_secret = {});
   bool SendJsonRpcStdio(const nlohmann::json& req,
                         nlohmann::json& resp_out,
                         const std::function<bool()>& is_cancelled,
                         std::string* error_out);
-  bool SendJsonRpcHttp(const nlohmann::json& req,
-                       nlohmann::json& resp_out,
-                       const std::function<bool()>& is_cancelled,
-                       std::string* error_out);
+  bool SendJsonRpcHttp(
+      const nlohmann::json& req,
+      nlohmann::json& resp_out,
+      const std::function<bool()>& is_cancelled,
+      std::string* error_out,
+      const std::function<void(std::string_view)>& register_secret = {});
   bool SendNotification(const nlohmann::json& notif);
 
   McpServerConfig cfg_;
@@ -125,6 +134,8 @@ class McpManager {
  private:
   std::mutex mu_;
   std::vector<McpServerConfig> last_configs_;
+  bool last_sync_had_error_ = false;
+  std::chrono::steady_clock::time_point last_sync_time_{};
   std::unordered_map<std::string, std::shared_ptr<McpClient>> clients_;
 };
 

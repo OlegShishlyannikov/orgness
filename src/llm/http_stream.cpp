@@ -1,6 +1,7 @@
 #include "llm/http_stream.hpp"
 #include "llm/sse.hpp"
 #include "util/log.hpp"
+#include "util/text.hpp"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -8,6 +9,8 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <random>
@@ -15,27 +18,16 @@
 
 namespace orgness::llm {
 
-namespace {
-
-constexpr size_t kMaxErrorBodyBytes = 16 * 1024;
-std::once_flag g_curl_init_once;
-
-void EnsureCurlInitialized() {
+void EnsureCurlGlobalInitialized() {
+  static std::once_flag g_curl_init_once;
   std::call_once(g_curl_init_once, [] { curl_global_init(CURL_GLOBAL_DEFAULT); });
 }
 
-bool StartsWithIgnoreCaseAscii(std::string_view s, std::string_view prefix) {
-  if (s.size() < prefix.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < prefix.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(s[i])) !=
-        std::tolower(static_cast<unsigned char>(prefix[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
+namespace {
+
+constexpr size_t kMaxErrorBodyBytes = 16 * 1024;
+constexpr long kStreamLowSpeedLimitBytesPerSec = 1L;
+constexpr long kStreamLowSpeedTimeSec = 300L;
 
 bool IsRetryableHttpStatus(int status) {
   return status == 408 || status == 429 || status == 500 || status == 502 ||
@@ -87,11 +79,13 @@ int ComputeBackoffMs(const RetryPolicy& policy, int retry_index, int retry_after
   if (base == 0) {
     return 0;
   }
-  const int shift = std::min(retry_index, 10);
-  int delay = base << shift;
+  const uint64_t shift = static_cast<uint64_t>(std::clamp(retry_index, 0, 20));
+  uint64_t delay_u64 = static_cast<uint64_t>(base) << shift;
   if (max_ms > 0) {
-    delay = std::min(delay, max_ms);
+    delay_u64 = std::min<uint64_t>(delay_u64, static_cast<uint64_t>(max_ms));
   }
+  delay_u64 = std::min<uint64_t>(delay_u64, static_cast<uint64_t>(INT_MAX / 2));
+  int delay = static_cast<int>(delay_u64);
   thread_local std::mt19937 rng{std::random_device{}()};
   const int jitter_span = std::max(1, delay / 5);
   std::uniform_int_distribution<int> dist(-jitter_span, jitter_span);
@@ -123,7 +117,7 @@ size_t HeaderCallback(char* buffer, size_t size, size_t nitems, void* userdata) 
   const size_t total = size * nitems;
   auto* st = static_cast<StreamState*>(userdata);
   std::string_view line(buffer, total);
-  if (StartsWithIgnoreCaseAscii(line, "retry-after:")) {
+  if (util::StartsWithIgnoreCaseAscii(line, "retry-after:")) {
     line.remove_prefix(12);
     while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
       line.remove_prefix(1);
@@ -190,7 +184,7 @@ HttpResponse HttpPostSse(
     const std::function<bool()>& cancelled,
     const std::function<void(std::string_view event, std::string_view data)>&
         on_sse) {
-  EnsureCurlInitialized();
+  EnsureCurlGlobalInitialized();
   HttpResponse resp;
   if (cancelled && cancelled()) {
     resp.cancelled = true;
@@ -254,6 +248,9 @@ HttpResponse HttpPostSse(
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, req.connect_timeout_sec);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT,
+                     kStreamLowSpeedLimitBytesPerSec);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, kStreamLowSpeedTimeSec);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 

@@ -1,5 +1,7 @@
 #include "llm/subagents.hpp"
 
+#include "org/escape.hpp"
+
 #include <utility>
 #include <vector>
 
@@ -102,24 +104,36 @@ bool SpawnSubagentBranch(org::OrgDocument& doc,
     return false;
   }
 
+  auto sanitize_single_line = [](std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (char c : sv) {
+      out.push_back((c == '\r' || c == '\n') ? ' ' : c);
+    }
+    return out;
+  };
+  const std::string safe_role = sanitize_single_line(req.role);
+  const std::string safe_profile = sanitize_single_line(req.profile);
+  const std::string safe_prompt = org::EscapeOrgBodyHeadings(req.prompt);
+
   std::vector<std::pair<std::string, std::string>> user_props;
   user_props.emplace_back("SUBAGENT", "t");
-  user_props.emplace_back("SUBAGENT_ROLE", req.role);
+  user_props.emplace_back("SUBAGENT_ROLE", safe_role);
   user_props.emplace_back("COLLAPSED", "t");
   if (req.context_mode == "isolated") {
     user_props.emplace_back("THREAD", "new");
   }
-  if (!req.profile.empty()) {
-    user_props.emplace_back("PROFILE", req.profile);
+  if (!safe_profile.empty()) {
+    user_props.emplace_back("PROFILE", safe_profile);
   }
   if (req.readonly) {
     user_props.emplace_back("MODE", "plan");
   }
 
-  const std::string user_title = "Subagent: " + req.role;
+  const std::string user_title = "Subagent: " + safe_role;
   const std::string uid = org::AddChildNode(
-      doc, req.parent_assistant_id, org::NodeKind::User, user_title, req.prompt,
-      user_props);
+      doc, req.parent_assistant_id, org::NodeKind::User, user_title,
+      safe_prompt, user_props);
   if (uid.empty()) {
     if (error_out) *error_out = "failed to create subagent USER node";
     return false;

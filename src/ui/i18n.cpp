@@ -1,6 +1,7 @@
 #include "ui/i18n.hpp"
 
 #include "org/document.hpp"
+#include "util/text.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -9,32 +10,6 @@
 #include <system_error>
 
 namespace orgness::ui {
-
-namespace {
-
-std::string_view TrimAscii(std::string_view sv) {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                         sv.front() == '\r' || sv.front() == '\n')) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                         sv.back() == '\r' || sv.back() == '\n')) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
-
-std::string ToLowerAscii(std::string_view sv) {
-  std::string out;
-  out.reserve(sv.size());
-  for (char c : sv) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
-
-}  // namespace
 
 std::string_view LangCode(Lang lang) {
   switch (lang) {
@@ -47,7 +22,7 @@ std::string_view LangCode(Lang lang) {
 }
 
 std::optional<Lang> ParseLangCode(std::string_view text) {
-  const std::string low = ToLowerAscii(TrimAscii(text));
+  const std::string low = util::ToLowerAscii(util::TrimAllWs(text));
   if (low == "en" || low.starts_with("en_") || low.starts_with("en-") ||
       low == "english") {
     return Lang::En;
@@ -139,6 +114,12 @@ std::string_view Tr(Lang lang, TextKey key) {
 
     case TextKey::ApprovalTitlePrefix:
       return ru ? "Подтверждение: " : "Approve: ";
+    case TextKey::ApprovalHint:
+      return ru
+                 ? "←/→ выбор · Enter применить · д/в/н быстро · ↑/↓ прокрутка · Tab свернуть"
+                 : "←/→ button · Enter confirm · y/a/n quick · ↑/↓ scroll · Tab fold";
+    case TextKey::ApprovalArgsHeading:
+      return ru ? "Аргументы" : "Arguments";
 
     case TextKey::QuestionTitle:
       return ru ? "Вопрос агента" : "Agent Question";
@@ -175,10 +156,6 @@ std::string_view Tr(Lang lang, TextKey key) {
     case TextKey::NoteSessionSwitchedPrefix:
       return ru ? "сессия: " : "session: ";
 
-    case TextKey::SchedTitle:
-      return ru ? "Запланировать" : "Schedule";
-    case TextKey::SchedDeadlineTitle:
-      return ru ? "Дедлайн" : "Deadline";
     case TextKey::SchedTabScheduled:
       return ru ? "План" : "Scheduled";
     case TextKey::SchedTabDeadline:
@@ -230,11 +207,6 @@ std::string_view Tr(Lang lang, TextKey key) {
       return ru ? "профиль: " : "profile: ";
     case TextKey::NoteProfileCleared:
       return ru ? "профиль сброшен" : "profile cleared";
-    case TextKey::NoteRecoveredStalePrefix:
-      return ru ? "восстановлено прерванных узлов: "
-                : "recovered interrupted node(s): ";
-    case TextKey::NoteRecoveredStaleSuffix:
-      return "";
 
     case TextKey::FooterEdit:
       return ru ? "правка  Esc" : "edit  Esc";
@@ -254,6 +226,8 @@ std::string_view Tr(Lang lang, TextKey key) {
       return ru ? "фильтр" : "filter";
     case TextKey::FooterPlanMode:
       return ru ? "ПЛАН (read-only)" : "PLAN (read-only)";
+    case TextKey::FooterDangerousMode:
+      return ru ? "ОПАСНЫЙ (без спроса)" : "DANGEROUS (no-ask)";
     case TextKey::FooterSchedPrefix:
       return ru ? "план " : "sched ";
     case TextKey::FooterSchedDue:
@@ -314,6 +288,11 @@ std::string_view Tr(Lang lang, TextKey key) {
       return ru ? "режим плана вкл (только чтение)" : "plan mode on (read-only)";
     case TextKey::NotePlanModeOff:
       return ru ? "режим плана выкл" : "plan mode off";
+    case TextKey::NoteDangerousModeOn:
+      return ru ? "опасный режим вкл (без подтверждений)"
+                : "dangerous mode on (no approval prompts)";
+    case TextKey::NoteDangerousModeOff:
+      return ru ? "опасный режим выкл" : "dangerous mode off";
     case TextKey::NoteNoCheckpoint:
       return ru ? "нет чекпоинта для отката" : "no file checkpoint to revert";
     case TextKey::NoteRevertedPrefix:
@@ -324,10 +303,6 @@ std::string_view Tr(Lang lang, TextKey key) {
       return ru ? "Перезаписать состояние из чекпоинта?" : "Overwrite with checkpoint snapshot?";
     case TextKey::BtnOverwrite:
       return ru ? "Перезаписать" : "Overwrite";
-    case TextKey::NoteSkippedOverduePrefix:
-      return ru ? "пропущено просроченных: " : "skipped ";
-    case TextKey::NoteSkippedOverdueSuffix:
-      return ru ? "" : " overdue schedule(s)";
     case TextKey::NoteCancelRunningLlm:
       return ru ? "сначала отмени активный запрос LLM (Ctrl+G)"
                 : "cancel running LLM first (Ctrl+G)";
@@ -366,6 +341,47 @@ std::string_view Tr(Lang lang, TextKey key) {
       return ru ? "некорректное имя свойства" : "invalid property key";
     case TextKey::NotePropertyHint:
       return ru ? "формат: KEY=VALUE или KEY=" : "use KEY=VALUE or KEY=";
+    case TextKey::NoteMultipleRunsCancelHint:
+      return ru ? "активно несколько запусков — наведите курсор на нужный"
+                : "multiple runs active — move cursor to target";
+
+    case TextKey::UndoTreeTitle:
+      return ru ? "Дерево правок" : "Undo Tree";
+    case TextKey::UndoTreeNodesWord:
+      return ru ? "узл." : "nodes";
+    case TextKey::UndoTreeBranchesWord:
+      return ru ? "вет." : "br";
+    case TextKey::UndoTreeDiffVsParent:
+      return ru ? "diff: с родителем" : "diff: vs parent";
+    case TextKey::UndoTreeDiffVsEntry:
+      return ru ? "diff: с исходным" : "diff: vs entry";
+    case TextKey::UndoTreeDiffVsSaved:
+      return ru ? "diff: с диском ★" : "diff: vs saved ★";
+    case TextKey::UndoTreeDiffEmpty:
+      return ru ? "(без изменений)" : "(no changes)";
+    case TextKey::UndoTreeHint:
+      return ru
+                 ? "↑↓←→ ход · d/D diff · t время · m/r рег · s ★ · x удал · Enter/Esc"
+                 : "↑↓←→ nav · d/D diff · t time · m/r reg · s ★ · x prune · Enter/Esc";
+    case TextKey::UndoTreeRegisterStorePrompt:
+      return ru ? "Сохранить в регистр [0-9 a-z]: " : "Store register [0-9 a-z]: ";
+    case TextKey::UndoTreeRegisterJumpPrompt:
+      return ru ? "Перейти к регистру [0-9 a-z]: " : "Jump to register [0-9 a-z]: ";
+    case TextKey::UndoTreeRegisterStoredPrefix:
+      return ru ? "регистр " : "register ";
+    case TextKey::UndoTreeRegisterNotSet:
+      return ru ? "регистр не задан" : "register not set";
+    case TextKey::UndoTreeJumpedSaved:
+      return ru ? "сохранённое состояние ★" : "saved state ★";
+    case TextKey::UndoTreeNoSaved:
+      return ru ? "нет сохранённого узла" : "no saved node";
+    case TextKey::UndoTreePruned:
+      return ru ? "ветка удалена" : "branch pruned";
+    case TextKey::UndoTreePruneProtected:
+      return ru ? "нельзя удалить активный/сохранённый путь"
+                : "cannot prune active/saved path";
+    case TextKey::UndoTreeBranchHintSuffix:
+      return ru ? " вет. · Alt+Z)" : " branches · Alt+Z)";
   }
   return "";
 }
@@ -417,7 +433,8 @@ std::string BuildHelpOrgSource(Lang lang) {
 
 Интерактивный ~.org~-документ (только чтение).
 Сворачивай разделы по ~Tab~ / ~Shift+Tab~, переходи по ссылкам по ~Enter~
-(возврат по ~Ctrl+O~), копируй примеры ~#+begin_src~ клавишей ~y~ или ~Alt+C~.
+(возврат по ~Ctrl+O~), копируй примеры ~#+begin_src~ клавишей ~y~ / ~Alt+C~
+или просто выделяй любой текст мышью (при отпускании сразу копируется в буфер).
 
 Разделы: [[*Как устроена сессия]] · [[*Сценарии работы]] · [[*Горячие клавиши]] · [[*Инструменты, навыки, MCP и субагенты]] · [[*Конфигурация (config.org)]] · [[*Поиск и фильтрация]] · [[*Советы]]
 
@@ -439,7 +456,7 @@ std::string BuildHelpOrgSource(Lang lang) {
 - ~{SUMMARY}~ :: свёрнутая точка компактификации контекста (отсекает раннюю переписку при сборке промпта, сохраняя ~{SYSTEM}~ и закреплённые ~:pin:~ узлы выше).
 - ~{TOOL}~ :: свёрнутый по умолчанию контейнер ~tools (N)~ с диффами, выводом команд и ссылками на чекпоинты (~:CHECKPOINT:~) или выгруженные логи.
 - Обычный заголовок без роли :: тема-контейнер или задача (~** TODO ...~). В середине ленты такие соседи пропускаются; вложенные внутрь ~{USER}~ / ~{MERGE}~ / ~{SYSTEM}~ уходят вместе с сообщением.
-- Статусы ~[...]~ :: ~[THINKING]~, ~[STREAMING]~, ~[RUNNING]~, ~[WAITING]~ показывают активную работу LLM (включая живой вывод shell и ожидание ответа/подтверждения); ~[TODO]~ / ~[DONE]~ и кастомные ~#+TODO:~ работают как задачи.
+- Статусы ~[...]~ :: ~[THINKING]~, ~[STREAMING]~, ~[RUNNING]~, ~[WAITING]~ показывают активную работу LLM (включая живой вывод shell и ожидание ответа/подтверждения); ~[ERROR]~ подсвечивает ошибочные ответы красным текстом (они остаются видны в файле, но не попадают в контекст следующих запросов); ~[TODO]~ / ~[DONE]~ и кастомные ~#+TODO:~ работают как задачи.
 - Расписание ~SCHEDULED~ :: отображается прямо в строке заголовка сразу после роли.
 - Субагентские ветки :: дочерние ветки со свойством ~:SUBAGENT: t~ (свёрнуты по умолчанию, раскрываются по ~Tab~).
 - Строка состояния (футер) :: показывает ~PLAN (read-only)~ в режиме плана, ~ctx X/Y (Z%) · $cost~ (заполнение окна контекста и оценку стоимости ветки), ~sched ...~ (ближайший таймер), ~deadline!~ (горящие дедлайны) и счётчик активных запросов.
@@ -474,7 +491,7 @@ std::string BuildHelpOrgSource(Lang lang) {
 1. Выбери модель профилем через ~Alt+G~ (из ~config.org~) или отредактируй шапку ~#+...~ наверху файла (~i~ / ~Alt+E~).
 2. Нажми ~Ctrl+N~ на корневом ~*~ для новой темы или на последнем ~{ASSISTANT}~ для продолжения ленты на том же уровне (нажатие ~Esc~ на пустом черновике удаляет его).
 3. Отправь запрос по ~Alt+Enter~ или ~Ctrl+Enter~[fn:extkeys] (работает прямо из режима правки). После ответа модель подберёт короткий заголовок и файл автосохранится.
-4. Отменить активный запрос (включая запущенных им субагентов) можно в любой момент клавишей ~Ctrl+G~.
+4. Отменить активный запрос (включая запущенных им субагентов) можно в любой момент клавишей ~Ctrl+G~ — в том числе прямо из режима редактирования, из модалки подтверждения команд или с другой ветки (если запущен один запрос).
 
 ** Автодополнение ~@файлов~ и ~/навыков~
 
@@ -508,7 +525,8 @@ std::string BuildHelpOrgSource(Lang lang) {
 ** Безопасность: Plan Mode, права, песочница и чекпоинты
 
 - ~Alt+U~ переключает ~Plan Mode~ (только чтение): изменяющие и shell-инструменты скрываются от модели, в футере горит ~PLAN (read-only)~. Режим также задаётся через ~/plan~ или ~:MODE: plan~.
-- Перед выполнением ~write_file~, ~edit_file~, ~run_command~, ~bg_stop~, ~org_*~ и MCP-тулов с ~APPROVAL: ask~ показывается модалка подтверждения: *Разрешить* (один раз), *Всегда (<узкий шаблон>)* (на сессию) или *Отклонить*.
+- ~Alt+Y~ (или флаг ~--dangerous~, либо ~#+MODE: dangerous~ / ~:MODE: dangerous~) переключает ~Dangerous Mode~: команды и правки файлов выполняются без модалок подтверждения (включая ~ask:~ в ~config.org~ и субагентов), но явные ~deny:~, ~read_secret~ и защита секретов (~~/.ssh~, ~~/.gnupg~, ~.env*~, ~pass~) остаются активны. В футере горит красный индикатор ~ОПАСНЫЙ (без спроса)~.
+- Перед выполнением ~write_file~, ~edit_file~, ~run_command~, ~read_secret~, ~bg_stop~, ~org_*~ и MCP-тулов с ~APPROVAL: ask~ показывается модалка подтверждения фиксированного размера со встроенным прокручиваемым и сворачиваемым Org-просмотром полной команды или диффа (~Tab~, стрелки, ~PgUp~/~PgDn~, ~y~/~Alt+C~, выделение мышью, ~Ctrl+G~ для отмены хода) и кнопками *Разрешить* (один раз), *Всегда (<узкий шаблон>)* (на сессию) или *Отклонить*.
 - Секретные пути (~~/.password-store~, ~~/.ssh~, ~~/.gnupg~, ~.env*~ с проверкой симлинков) жёстко заблокированы политикой.
 - Песочница ~bwrap~ (~SANDBOX: workspace~ или ~workspace-offline~) изолирует команды shell внутри ~#+CWD:~ и скрывает домашние секреты (fail-closed, если ~bwrap~ не установлен).
 - Каждая правка файла моделью сохраняет SHA-256 чекпоинт в ~<сессия>.artifacts/checkpoints/~. Нажми ~Alt+R~ на узле ~{TOOL}~ или ~{ASSISTANT}~, чтобы откатить правки (при ручных изменениях файла появится подтверждение перезаписи).
@@ -530,9 +548,17 @@ std::string BuildHelpOrgSource(Lang lang) {
 ** Babel, вложения, медиа и правка дерева
 
 - ~Ctrl+R~ на блоке ~#+begin_src <язык>~ (~bash~, ~python3~, ~dot~, ~typescript~, ~c~, ~cpp~, ~rust~, ~go~ и др.) запускает код и подставляет ~#+RESULTS:~ (повторный ~Ctrl+R~ — отмена).
-- ~Alt+A~ — прикрепить файл в ~<сессия>.artifacts/~; ~Alt+P~ — вставить PNG из буфера обмена (до 4 картинок до 10 МБ уходят в модель); ~Alt+I~ — переключить inline-превью.
+- ~Alt+A~ — прикрепить файл в ~<сессия>.artifacts/~; ~Alt+P~ — вставить PNG из буфера обмена (работает и в режиме просмотра, и прямо при редактировании; до 4 картинок до 10 МБ уходят в модель); ~Alt+I~ — переключить inline-превью.
 - ~Enter~ на ссылке открывает код во встроенном ~$EDITOR~ (с ~::строка~, ~::строка:колонка~, ~::текст~), медиа — на весь экран, ~http(s)://~ — через ~xdg-open~.
 - ~i~ / ~e~ — встроенная правка блока или шапки (~Esc~ сохраняет); ~Alt+E~ — внешний ~$EDITOR~; ~Alt+↑/↓/←/→~ — перемещение и уровень поддерева; ~Alt+D~ — удаление; ~Ctrl+Z~ / ~Ctrl+U~ — undo / redo.
+
+** Дерево истории правок (undo-tree, Alt+Z)
+
+- ~Alt+Z~ открывает справа split-панель ветвящейся истории правок в стиле Emacs с живым предпросмотром документа (работает и из режима просмотра, и из режима редактирования — при закрытии возвращает обратно).
+- Навигация в дереве: ~↑~ / ~↓~ (~k~/~j~/~p~/~n~) — откат и повтор по ветке, ~←~ / ~→~ (~h~/~l~/~b~/~f~) — переключение между параллельными ветками, ~Home~ / ~End~ — к корню / листу, клик мышью — прыжок на любой узел.
+- Инструменты панели: ~d~ — показать/скрыть unified diff, ~D~ — переключить базу диффа (~vs parent~ / ~vs entry~ / ~vs saved~; прокрутка ~[~ / ~]~, ~Ctrl+↑/↓~ или колесом), ~t~ — время правок, ~s~ — прыжок к сохранённой на диске точке ~★~, ~m~ / ~r~ — сохранить и перейти к регистру (~a-z~, ~0-9~), ~x~ — удалить неактивную ветку.
+- ~Enter~ / ~q~ / ~Alt+Z~ применяют выбранное состояние; ~Esc~ / ~Ctrl+G~ полностью откатывают предпросмотр к состоянию на момент открытия панели.
+- Хранение: история сжимается (~zstd+base64~) и сохраняется в read-only Org-drawer ~:ORGNESS_UNDO_TREE:~ прямо в шапке ~.org~-файла (скрыт в TUI и не попадает в контекст LLM, переносится вместе с файлом при переименовании).
 
 * Горячие клавиши
 
@@ -562,9 +588,10 @@ std::string BuildHelpOrgSource(Lang lang) {
 | Ctrl+B     | Новое ответвление ~USER~ уровнем глубже                           |
 | Alt+Enter  | Отправить ~USER~ / ~MERGE~ в LLM (работает везде)                 |
 | Ctrl+Enter | Отправить ~USER~ / ~MERGE~ в LLM (в tmux нужен extended-keys)     |
-| Ctrl+G     | Отменить активный запрос LLM (и его субагентов) в текущей ветке   |
+| Ctrl+G     | Отменить активный запрос LLM (и субагентов; везде и в Edit Mode)  |
 | Alt+G      | Выбрать профиль модели из ~config.org~ (для сессии или ветки)     |
 | Alt+U      | Переключить ~Plan Mode~ (только чтение, без правок ФС и shell)    |
+| Alt+Y      | Переключить ~Dangerous Mode~ (без запросов подтверждения тулов)   |
 | Alt+R      | Откатить файловые чекпоинты на узле ~{TOOL}~ или ~{ASSISTANT}~    |
 | Alt+L      | Задать или сбросить свойство узла (~KEY=VALUE~ или ~KEY=~)        |
 | Alt+S      | Задать / сбросить ~SCHEDULED~ или ~DEADLINE~ (календарь и часы)   |
@@ -589,6 +616,7 @@ std::string BuildHelpOrgSource(Lang lang) {
 | Ctrl+C/X/V    | Копировать / вырезать / вставить (в режиме редактирования)     |
 | Ctrl+Z        | Отменить последнее изменение (undo)                            |
 | Ctrl+U        | Повторить отменённое изменение (redo)                          |
+| Alt+Z         | Дерево истории правок (undo-tree; работает и в Edit Mode)      |
 | Alt+E         | Редактировать текущий блок или шапку во внешнем ~$EDITOR~      |
 | Alt+↑ / ↓     | Переместить поддерево выше / ниже среди соседей                |
 | Alt+← / →     | Повысить / понизить уровень поддерева                          |
@@ -604,11 +632,22 @@ std::string BuildHelpOrgSource(Lang lang) {
 | y / Alt+C | Скопировать выбранный URL или блок кода ~#+begin_src~    |
 | Ctrl+R    | Запустить или отменить блок кода ~#+begin_src~ (Babel)   |
 | Alt+A     | Прикрепить файл по пути                                  |
-| Alt+P     | Вставить PNG из буфера обмена                            |
+| Alt+P     | Вставить PNG из буфера обмена (в просмотре и Edit Mode)  |
 | Alt+I     | Включить / выключить inline-превью медиа                 |
 | Space     | Пауза / воспроизведение GIF или видео                    |
 | [ / ]     | Перемотка видео на −5 / +5 секунд                        |
 | m         | Выключить / включить звук видео                          |
+
+** Мышь
+
+| Действие             | Поведение                                                               |
+|----------------------+-------------------------------------------------------------------------|
+| Зажать и тянуть ЛКМ  | Выделить текст в стиле tmux: при отпускании копирует и снимает выделение |
+| Колесо при выделении | Прокручивает документ и продолжает выделение; ~Esc~ отменяет выделение  |
+| Клик ЛКМ (без драга) | Выбрать строку, перейти по ссылке, свернуть повторным кликом / чекбокс  |
+| Колесо / скроллбар   | Прокрутка документа или модального окна                                 |
+
+Выделение мышью работает в режиме просмотра, в read-only блоках (~{ASSISTANT}~, ~{TOOL}~) в режиме редактирования и во всех Org-модалках (подтверждение команд, справка, расписание). Копируется чистый видимый текст без направляющих ~│ ~ и без скрытых строк свёрнутых drawer-ов.
 
 ** Поиск, сессии, язык, справка и выход
 
@@ -626,7 +665,7 @@ std::string BuildHelpOrgSource(Lang lang) {
 ** Встроенные инструменты агента
 
 - Файлы и поиск :: ~read_file~, ~list_dir~, ~grep~, ~write_file~, ~edit_file~ (работают в ~#+CWD:~, пишут unified diff и чекпоинты).
-- Shell и фоновые процессы :: ~run_command~ (живой стриминг последних строк прямо в ~{ASSISTANT}~; параметр ~background: true~ запускает процесс в фоне с буфером 64 КБ), ~bg_output~ (статус и вывод), ~bg_stop~ (остановка; все фоновые процессы корректно завершаются при выходе).
+- Shell и фоновые процессы :: ~run_command~ (живой стриминг последних строк прямо в ~{ASSISTANT}~; параметр ~background: true~ запускает процесс в фоне с буфером 64 КБ), ~read_secret~ (безопасное чтение секретов/ключей, например через ~pass~: значение доступно LLM только в рамках текущего шага, а в лог ~.org~ и артефакты пишется ~*****~), ~bg_output~ (статус и вывод), ~bg_stop~ (остановка; все фоновые процессы корректно завершаются при выходе).
 - Параллельное выполнение :: подряд идущие read-only вызовы (~read_file~, ~list_dir~, ~grep~, ~org_*~ чтения, ~memory_read~, ~web_*~, ~bg_output~) выполняются параллельно (до 4 одновременно) с сохранением порядка. Выводы >16 КБ автоматически выгружаются в ~.artifacts/tool-*.log~ с превью начала и конца.
 - Интерактивный диалог :: ~ask_question~ открывает модалку с выбором одного или нескольких вариантов (~Space~ / ~1..9~ / ~Enter~) и полем «Другое».
 - Инструменты Org-сессии :: чтение (~org_outline~, ~org_read_node~, ~org_get_branch~) и безопасные правки документа через главный поток с поддержкой undo (~org_schedule~, ~org_add_todo~, ~org_set_status~).
@@ -729,7 +768,7 @@ std::string BuildHelpOrgSource(Lang lang) {
 - ~TEMPERATURE~, ~MAX_TOKENS~, ~THINKING_BUDGET~, ~REASONING_EFFORT~, ~MAX_TOOL_STEPS~ :: параметры генерации и цикла инструментов (~MAX_TOOL_STEPS=0~ — без ограничений).
 - ~CONTEXT_WINDOW~, ~COMPACT_THRESHOLD~, ~PRICE_INPUT_PER_1M~, ~PRICE_OUTPUT_PER_1M~, ~PRICE_CACHE_READ_PER_1M~, ~PRICE_CACHE_WRITE_PER_1M~ :: расчёт индикатора контекста, стоимости и порога авто-сжатия.
 - ~SANDBOX~ :: режим песочницы ~bwrap~ (~none~, ~workspace~, ~workspace-offline~).
-- ~MODE~ :: ~plan~ включает ~Plan Mode~ для файла или ветки.
+- ~MODE~ :: ~plan~ включает ~Plan Mode~ (только чтение), ~dangerous~ — ~Dangerous Mode~ (без подтверждений), ~normal~ — обычный режим для файла или ветки.
 - ~SCHEDULE_TOOLS~ :: политика прав при автозапуске по ~SCHEDULED~ (~ask~, ~readonly~ или ~auto~).
 - ~MERGE_MODE~ :: ~branch~ (отдельные ветки целиком) или ~leaf~ (только конечные узлы).
 - ~SYSTEM~, ~THREAD~ :: системный промпт и изоляция ветки (~THREAD: new~).
@@ -754,7 +793,7 @@ std::string BuildHelpOrgSource(Lang lang) {
 
 * Советы
 
-- Ошибки запросов LLM до первых выполненных тулов и внутренние read-only вызовы сессии (~org_outline~, ~org_read_node~, ~org_get_branch~) не засоряют ~.org~. Диагностика пишется в ~journald~: ~journalctl -t orgness -f~ (уровень задаётся ~ORGNESS_LOG~).
+- Ошибочные ответы LLM остаются видимыми в ~.org~ как красные узлы ~{ASSISTANT} [ERROR]~, но автоматически исключаются из контекста следующих запросов. Внутренние read-only вызовы сессии (~org_outline~, ~org_read_node~, ~org_get_branch~) в ~.org~ не пишутся. Диагностика пишется в ~journald~: ~journalctl -t orgness -f~ (уровень задаётся ~ORGNESS_LOG~).
 - Тег ~:pin:~ (~Alt+K~) закрепляет узел внутри корневой темы ~*~ (или на весь файл, если стоит на корне ~*~) и сохраняет его при компактификации ~{SUMMARY}~; ~:noexport:~ (~Alt+X~) имеет приоритет над ~:pin:~.
 - В полноэкранном окне медиа (~Enter~ на картинке / GIF / видео): ~Space~ — пауза, ~[ / ]~ — перемотка ±5 с, ~m~ — звук, ~Esc~ / ~Enter~ / ~q~ или клик вне окна — закрыть.
 - Закрыть эту справку можно клавишами ~Esc~, ~?~, ~q~, ~F1~ или кликом мышью за её пределами.
@@ -767,7 +806,8 @@ std::string BuildHelpOrgSource(Lang lang) {
 
 Read-only interactive ~.org~ document.
 Fold sections with ~Tab~ / ~Shift+Tab~, follow links with ~Enter~ (go back
-with ~Ctrl+O~), and copy ~#+begin_src~ examples with ~y~ or ~Alt+C~.
+with ~Ctrl+O~), copy ~#+begin_src~ examples with ~y~ / ~Alt+C~, or drag with
+the mouse to copy any text tmux-style on release.
 
 Sections: [[*Session Structure]] · [[*Workflows]] · [[*Keybindings]] · [[*Tools, Skills, Memory, MCP & Subagents]] · [[*Configuration (config.org & File Header)]] · [[*Search and Filtering]] · [[*Tips]]
 
@@ -789,7 +829,7 @@ keeps standard unbracketed keywords, revealed while editing with ~i~):
 - ~{SUMMARY}~ :: collapsed context compaction checkpoint (cuts off earlier dialogue turns while preserving ~{SYSTEM}~ and ~:pin:~ nodes above it).
 - ~{TOOL}~ :: collapsed-by-default ~tools (N)~ group holding unified diffs, command output, checkpoint IDs (~:CHECKPOINT:~), and offloaded log links.
 - Plain heading (no role) :: topic container or task (e.g. ~** TODO ...~). Skipped as siblings mid-thread; included with the message when nested under ~{USER}~ / ~{MERGE}~ / ~{SYSTEM}~.
-- Statuses ~[...]~ :: ~[THINKING]~, ~[STREAMING]~, ~[RUNNING]~, ~[WAITING]~ show live LLM state (including live shell streaming and pending approvals/questions); ~[TODO]~ / ~[DONE]~ and custom ~#+TODO:~ act as task states.
+- Statuses ~[...]~ :: ~[THINKING]~, ~[STREAMING]~, ~[RUNNING]~, ~[WAITING]~ show live LLM state (including live shell streaming and pending approvals/questions); ~[ERROR]~ highlights failed replies in red (kept visible in the file while excluded from future LLM context); ~[TODO]~ / ~[DONE]~ and custom ~#+TODO:~ act as task states.
 - Inline ~SCHEDULED~ :: rendered directly on the headline row right after the role.
 - Subagent branches :: child branches tagged with ~:SUBAGENT: t~ (collapsed by default; expand with ~Tab~).
 - Footer status bar :: shows ~PLAN (read-only)~ when Plan Mode is active, ~ctx X/Y (Z%) · $cost~ (branch context usage and estimated cost), ~sched ...~ (next scheduled timer), ~deadline!~ (urgent deadlines), and active run count.
@@ -824,7 +864,7 @@ To keep long conversations flat instead of deeply nested staircases:
 1. Pick a model profile via ~Alt+G~ (from ~config.org~) or edit the file header ~#+...~ at the top (~i~ / ~Alt+E~).
 2. Press ~Ctrl+N~ on a root ~*~ for a new topic, or on the last ~{ASSISTANT}~ to continue flat at the same level (pressing ~Esc~ on an empty draft deletes it).
 3. Submit with ~Alt+Enter~ or ~Ctrl+Enter~[fn:extkeys] (works directly from edit mode). On completion the model generates a concise title and the file auto-saves.
-4. Cancel the active request (cascading to any spawned subagents) at any time with ~Ctrl+G~.
+4. Cancel the active request (cascading to any spawned subagents) at any time with ~Ctrl+G~ — works directly from edit mode, from the approval modal, or from any branch when a single run is active.
 
 ** Inline ~@file~ and ~/skill~ autocomplete
 
@@ -858,7 +898,8 @@ Built-in slash commands (first line of a ~{USER}~ node):
 ** Safety: Plan Mode, permissions, sandbox, and checkpoints
 
 - ~Alt+U~ toggles ~Plan Mode~ (read-only): mutating and shell tools are hidden from the model and the footer displays ~PLAN (read-only)~. Also triggered via ~/plan~ or ~:MODE: plan~.
-- Mutating tools (~write_file~, ~edit_file~, ~run_command~, ~bg_stop~, ~org_*~, and ~APPROVAL: ask~ MCP tools) open an approval modal: *Allow* (once), *Always (<narrow pattern>)* (for this session), or *Deny*.
+- ~Alt+Y~ (or CLI ~--dangerous~, or ~#+MODE: dangerous~ / ~:MODE: dangerous~) toggles ~Dangerous Mode~: mutating tools, shell commands, and subagents execute without approval prompts (bypassing ~ask:~ rules in ~config.org~), while explicit ~deny:~ rules, ~read_secret~, and built-in secret guards (~~/.ssh~, ~~/.gnupg~, ~.env*~, ~pass~) remain enforced. The footer highlights ~DANGEROUS (no-ask)~ in red.
+- Mutating tools (~write_file~, ~edit_file~, ~run_command~, ~read_secret~, ~bg_stop~, ~org_*~, and ~APPROVAL: ask~ MCP tools) open a fixed-size approval modal with an embedded scrollable/foldable Org view of the full command or diff (~Tab~, arrows, ~PgUp~/~PgDn~, ~y~/~Alt+C~, mouse drag-copy, ~Ctrl+G~ to cancel the run) plus *Allow* (once), *Always (<narrow pattern>)* (for this session), or *Deny*.
 - Sensitive paths (~~/.password-store~, ~~/.ssh~, ~~/.gnupg~, ~.env*~ with symlink resolution) are hard-denied by ~PolicyEngine~.
 - Bubblewrap sandbox (~SANDBOX: workspace~ or ~workspace-offline~) confines shell commands to ~#+CWD:~ and masks home secret directories (fail-closed if ~bwrap~ is missing).
 - Every model file edit saves a SHA-256 checkpoint under ~<session>.artifacts/checkpoints/~. Press ~Alt+R~ on a ~{TOOL}~ or ~{ASSISTANT}~ node to revert edits (prompts before overwriting manually modified files).
@@ -880,9 +921,17 @@ Built-in slash commands (first line of a ~{USER}~ node):
 ** Babel, attachments, media, and tree editing
 
 - ~Ctrl+R~ on a ~#+begin_src <lang>~ block (~bash~, ~python3~, ~dot~, ~typescript~, ~c~, ~cpp~, ~rust~, ~go~, etc.) executes code and writes ~#+RESULTS:~ (press ~Ctrl+R~ again to cancel).
-- ~Alt+A~ attaches a file into ~<session>.artifacts/~; ~Alt+P~ pastes a PNG from the clipboard (up to 4 images, 10 MB each, sent automatically); ~Alt+I~ toggles inline previews.
+- ~Alt+A~ attaches a file into ~<session>.artifacts/~; ~Alt+P~ pastes a PNG from the clipboard (works in both view mode and edit mode; up to 4 images, 10 MB each, sent automatically); ~Alt+I~ toggles inline previews.
 - ~Enter~ on links opens code in embedded ~$EDITOR~ (~::line~, ~::line:col~, ~::search~), media fullscreen, and ~http(s)://~ via ~xdg-open~.
 - ~i~ / ~e~ inline-edits the current node or header (~Esc~ commits); ~Alt+E~ opens external ~$EDITOR~; ~Alt+↑/↓/←/→~ moves/promotes/demotes subtrees; ~Alt+D~ deletes; ~Ctrl+Z~ / ~Ctrl+U~ undo / redo.
+
+** Branching undo history (undo-tree, Alt+Z)
+
+- ~Alt+Z~ opens the Emacs-style branching undo-tree visualizer on the right split-pane with live document preview (works from both view mode and edit mode, auto-committing and restoring edit mode on close).
+- Graph navigation: ~↑~ / ~↓~ (~k~/~j~/~p~/~n~) undo/redo along the branch, ~←~ / ~→~ (~h~/~l~/~b~/~f~) switch sibling branches, ~Home~ / ~End~ jump to root/leaf, mouse click jumps directly to any node.
+- Pane controls: ~d~ toggle unified diff, ~D~ cycle diff base (~vs parent~ / ~vs entry~ / ~vs saved~; scroll with ~[~ / ~]~, ~Ctrl+↑/↓~, or mouse wheel), ~t~ toggle timestamps, ~s~ jump to saved-on-disk node ~★~, ~m~ / ~r~ store or jump to register (~a-z~, ~0-9~), ~x~ prune an inactive branch.
+- ~Enter~ / ~q~ / ~Alt+Z~ keep the selected state; ~Esc~ / ~Ctrl+G~ abort and restore the document as it was before opening the pane.
+- Storage: compressed (~zstd+base64~) inside a read-only ~:ORGNESS_UNDO_TREE:~ Org-drawer in the ~.org~ preamble (hidden from the TUI and LLM context; travels with the file on rename/move).
 
 * Keybindings
 
@@ -912,9 +961,10 @@ Built-in slash commands (first line of a ~{USER}~ node):
 | Ctrl+B     | New child ~USER~ branch one level deeper                     |
 | Alt+Enter  | Send ~USER~ / ~MERGE~ to the LLM (works everywhere)          |
 | Ctrl+Enter | Send ~USER~ / ~MERGE~ to the LLM (needs extended-keys in tmux) |
-| Ctrl+G     | Cancel active LLM request (and subagents) in current branch  |
+| Ctrl+G     | Cancel active LLM run (and subagents; anywhere & in Edit Mode) |
 | Alt+G      | Pick a model profile from ~config.org~ (session or branch)   |
 | Alt+U      | Toggle ~Plan Mode~ (read-only, disables mutating tools)      |
+| Alt+Y      | Toggle ~Dangerous Mode~ (skip tool approval prompts)         |
 | Alt+R      | Revert file checkpoint(s) on a ~{TOOL}~ / ~{ASSISTANT}~ node |
 | Alt+L      | Set or remove node property (~KEY=VALUE~ or ~KEY=~)          |
 | Alt+S      | Set or clear ~SCHEDULED~ / ~DEADLINE~ (calendar & clock)     |
@@ -939,6 +989,7 @@ Built-in slash commands (first line of a ~{USER}~ node):
 | Ctrl+C/X/V   | Copy / cut / paste (in edit mode)                        |
 | Ctrl+Z       | Undo last change                                         |
 | Ctrl+U       | Redo undone change                                       |
+| Alt+Z        | Open branching undo-tree visualizer (view & edit mode)   |
 | Alt+E        | Edit current block or header in external ~$EDITOR~       |
 | Alt+↑ / ↓    | Move subtree up / down among siblings                    |
 | Alt+← / →    | Promote / demote subtree level                           |
@@ -954,11 +1005,22 @@ Built-in slash commands (first line of a ~{USER}~ node):
 | y / Alt+C | Copy selected URL or ~#+begin_src~ code block      |
 | Ctrl+R    | Run or cancel ~#+begin_src~ block (Babel)          |
 | Alt+A     | Attach file by path                                |
-| Alt+P     | Paste PNG from clipboard                           |
+| Alt+P     | Paste PNG from clipboard (view & edit mode)        |
 | Alt+I     | Toggle inline media previews                       |
 | Space     | Pause / resume GIF or video                        |
 | [ / ]     | Seek video −5 / +5 seconds                         |
 | m         | Mute / unmute video audio                          |
+
+** Mouse
+
+| Action              | Behavior                                                               |
+|---------------------+------------------------------------------------------------------------|
+| Left-drag           | Tmux-style select: copies to clipboard and clears highlight on release |
+| Wheel while dragging | Scrolls document and extends selection; ~Esc~ cancels selection       |
+| Plain left-click    | Select row, follow link, toggle fold on same row, or toggle checkbox   |
+| Wheel / scrollbar   | Scroll document or modal pane                                          |
+
+Mouse drag-copy works in view mode, on read-only blocks (~{ASSISTANT}~, ~{TOOL}~) in edit mode, and inside Org modals (approval, help, agenda). It copies clean visible text without indent guides (~│ ~) or hidden folded drawer lines.
 
 ** Search, Sessions, Language, Help, and Quit
 
@@ -976,7 +1038,7 @@ Built-in slash commands (first line of a ~{USER}~ node):
 ** Built-in Agent Tools
 
 - Files & search :: ~read_file~, ~list_dir~, ~grep~, ~write_file~, ~edit_file~ (confined to ~#+CWD:~, returning unified diffs and recording checkpoints).
-- Shell & background processes :: ~run_command~ (streams live output tail directly inside ~{ASSISTANT}~; ~background: true~ launches a managed background process with a 64 KB ring buffer), ~bg_output~ (inspect status/logs), ~bg_stop~ (terminate; all background processes stop cleanly on exit).
+- Shell & background processes :: ~run_command~ (streams live output tail directly inside ~{ASSISTANT}~; ~background: true~ launches a managed background process with a 64 KB ring buffer), ~read_secret~ (reads secrets/tokens e.g. via ~pass~ with explicit approval; returns the value to the LLM for the active turn only while logging ~*****~ in ~.org~ and scrubbing follow-up tool logs), ~bg_output~ (inspect status/logs), ~bg_stop~ (terminate; all background processes stop cleanly on exit).
 - Parallel execution :: contiguous policy-allowed read-only calls (~read_file~, ~list_dir~, ~grep~, read-only ~org_*~, ~memory_read~, ~web_*~, ~bg_output~) run concurrently (up to 4 threads) while preserving exact call order. Outputs >16 KB automatically offload to ~.artifacts/tool-*.log~ with head+tail preview.
 - Interactive questions :: ~ask_question~ opens a TUI modal with single/multi-select choices (~Space~ / ~1..9~ / ~Enter~) plus a free-form "Other" input.
 - Org session tools :: read-only inspection (~org_outline~, ~org_read_node~, ~org_get_branch~) and main-thread-synchronized mutations with undo (~org_schedule~, ~org_add_todo~, ~org_set_status~).
@@ -1079,7 +1141,7 @@ setting it on a root ~*~ switches the model for that entire topic.
 - ~TEMPERATURE~, ~MAX_TOKENS~, ~THINKING_BUDGET~, ~REASONING_EFFORT~, ~MAX_TOOL_STEPS~ :: generation and tool-loop settings (~MAX_TOOL_STEPS=0~ means unlimited).
 - ~CONTEXT_WINDOW~, ~COMPACT_THRESHOLD~, ~PRICE_INPUT_PER_1M~, ~PRICE_OUTPUT_PER_1M~, ~PRICE_CACHE_READ_PER_1M~, ~PRICE_CACHE_WRITE_PER_1M~ :: drives the footer context gauge, cost estimate, and auto-compaction threshold.
 - ~SANDBOX~ :: Bubblewrap isolation mode (~none~, ~workspace~, ~workspace-offline~).
-- ~MODE~ :: ~plan~ enables read-only ~Plan Mode~ for a session or branch.
+- ~MODE~ :: ~plan~ enables read-only ~Plan Mode~, ~dangerous~ enables no-prompt ~Dangerous Mode~, and ~normal~ restores interactive prompts for a session or branch.
 - ~SCHEDULE_TOOLS~ :: approval policy for mutating tools during ~SCHEDULED~ runs (~ask~, ~readonly~, or ~auto~).
 - ~MERGE_MODE~ :: ~branch~ (full distinct branches) or ~leaf~ (leaf nodes only).
 - ~SYSTEM~, ~THREAD~ :: system prompt and branch context isolation (~THREAD: new~).
@@ -1104,7 +1166,7 @@ setting it on a root ~*~ switches the model for that entire topic.
 
 * Tips
 
-- Failed LLM requests (before any persisted tool step) and internal read-only session calls (~org_outline~, ~org_read_node~, ~org_get_branch~) are kept out of the ~.org~ file. Inspect full logs via ~journalctl -t orgness -f~ (set level with ~ORGNESS_LOG~).
+- Failed LLM replies stay visible in ~.org~ as red ~{ASSISTANT} [ERROR]~ nodes while being excluded from future LLM context. Internal read-only session calls (~org_outline~, ~org_read_node~, ~org_get_branch~) are kept out of ~.org~. Inspect full logs via ~journalctl -t orgness -f~ (set level with ~ORGNESS_LOG~).
 - Tag ~:pin:~ (~Alt+K~) pins a node across its root ~*~ topic (or file-wide on a root ~*~) and preserves it across ~{SUMMARY}~ compactions; ~:noexport:~ (~Alt+X~) overrides ~:pin:~.
 - Inside fullscreen media (~Enter~ on image / GIF / video): ~Space~ pause, ~[ / ]~ seek ±5s, ~m~ mute, ~Esc~ / ~Enter~ / ~q~ or click outside to close.
 - Close this help modal with ~Esc~, ~?~, ~q~, ~F1~, or by clicking outside.

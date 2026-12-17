@@ -2,7 +2,7 @@
 
 A terminal-native LLM agent and branching conversation workbench where plain Emacs **Org-mode** (`.org`) files are the single source of truth.
 
-Built in C++20 on [FTXUI-kitty](https://github.com/OlegShishlyannikov/FTXUI-kitty) and [ftxui-org](https://github.com/OlegShishlyannikov/ftxui-org), `orgness` turns ordinary `.org` documents into interactive, git-friendly, multi-branch AI workspaces with inline Kitty graphics, 2D LaTeX math, Tree-sitter syntax highlighting, Org Babel execution, MCP servers, subagents, and Bubblewrap sandboxing.
+Built in C++23 on [FTXUI-kitty](https://github.com/OlegShishlyannikov/FTXUI-kitty) and [ftxui-org](https://github.com/OlegShishlyannikov/ftxui-org), `orgness` turns ordinary `.org` documents into interactive, git-friendly, multi-branch AI workspaces with inline Kitty graphics, 2D LaTeX math, Tree-sitter syntax highlighting, Org Babel execution, MCP servers, subagents, and Bubblewrap sandboxing.
 
 ![orgness workspace showing Kitty inline graphics, Unicode Org tables, 2D LaTeX math, checklists, and Tree-sitter C++ highlighting](docs/screenshots/workspace.png)
 
@@ -37,8 +37,8 @@ Built in C++20 on [FTXUI-kitty](https://github.com/OlegShishlyannikov/FTXUI-kitt
 - Automatic retries with exponential backoff + `Retry-After` handling, plus crash recovery for interrupted nodes.
 
 ### Agentic Tools, Safety & Extensibility
-- **Workspace & shell tools** — `read_file`, `list_dir`, `grep`, `write_file`, `edit_file`, streaming `run_command`, and managed background processes (`bg_output`, `bg_stop`). Contiguous read-only calls run in parallel (up to 4 threads); large outputs offload to `<session>.artifacts/`.
-- **Checkpoints & Plan Mode** — every model file edit saves a SHA-256 checkpoint revertible with `Alt+R`; `Plan Mode` (`Alt+U` or `/plan`) restricts the model to read-only inspection.
+- **Workspace & shell tools** — `read_file`, `list_dir`, `grep`, `write_file`, `edit_file`, streaming `run_command`, secret-safe `read_secret` (masks `.org` logs as `*****` and scrubs echoed secrets across the run and child subagents), and managed background processes (`bg_output`, `bg_stop`). Contiguous read-only calls run in parallel (up to 4 threads); large outputs offload to `<session>.artifacts/`.
+- **Checkpoints, Plan Mode & Dangerous Mode** — every model file edit saves a SHA-256 checkpoint revertible with `Alt+R`; `Plan Mode` (`Alt+U`, `/plan`, or `MODE: plan`) restricts the model to read-only inspection; `Dangerous Mode` (`--dangerous`, `Alt+Y`, or `MODE: dangerous`) skips tool approval prompts while keeping explicit `deny:` rules and secret-path guards active.
 - **Policy & Bubblewrap sandbox** — allow/ask/deny rules in `config.org`, hard-denied secret paths (`~/.ssh`, `~/.gnupg`, `~/.password-store`, `.env*`), and optional `bwrap` isolation (`SANDBOX: workspace` or `workspace-offline`).
 - **Interactive questions & subagents** — `ask_question` opens TUI multiple-choice dialogs (including `/grill-me`), and `invoke_subagent` spawns collapsible `:SUBAGENT: t` child branches with cascading `Ctrl+G` cancellation.
 - **Web, Org, Memory, Skills, MCP & Hooks** — `web_fetch` (with SSRF defense), `web_search` (Tavily / Brave / SearXNG), `org_*` session tools, `AGENTS.org` instructions, `/skill` Org skills, `memory.org`, **MCP servers** (`stdio` and Streamable `http`), and shell lifecycle hooks (`pre_tool`, `post_tool`, `on_approval`, `on_finish`, `on_schedule`).
@@ -48,23 +48,24 @@ Built in C++20 on [FTXUI-kitty](https://github.com/OlegShishlyannikov/FTXUI-kitt
 
 ### System Prerequisites
 
-All portable C/C++ dependencies ([FTXUI-kitty](https://github.com/OlegShishlyannikov/FTXUI-kitty), [ftxui-org](https://github.com/OlegShishlyannikov/ftxui-org), `tree-sitter`, `tree-sitter-org`, `SDL3`, `spdlog`, `nlohmann_json`, `curl`, `Catch2`) are fetched automatically from GitHub via CMake `FetchContent`.
+All portable C/C++ dependencies ([FTXUI-kitty](https://github.com/OlegShishlyannikov/FTXUI-kitty), [ftxui-org](https://github.com/OlegShishlyannikov/ftxui-org), `Boost.PFR`, `tree-sitter`, `tree-sitter-org`, `SDL3`, `spdlog`, `nlohmann_json`, `curl`, `Catch2`) are fetched automatically via CMake `FetchContent` (system `Boost.PFR` is used when installed).
 
-You only need a C++20 compiler, CMake >= 3.20, `pkg-config`, OpenSSL, and the following system C libraries:
+You only need a C++23 compiler (GCC 14+ or Clang 18+), CMake >= 3.20, `pkg-config`, OpenSSL, and the following system C libraries:
 - `libmagic` (`file`)
 - `libsystemd`
+- `libzstd` (`zstd`)
 - `libvterm`
 - FFmpeg (`libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil`)
 - *(Optional runtime)* `bubblewrap` (`bwrap`) for `SANDBOX: workspace` / `workspace-offline`
 
 **Arch Linux / Manjaro:**
 ```bash
-sudo pacman -S cmake ninja pkgconf openssl file systemd-libs libvterm ffmpeg bubblewrap
+sudo pacman -S cmake ninja pkgconf openssl file systemd-libs zstd libvterm ffmpeg bubblewrap
 ```
 
 **Debian / Ubuntu:**
 ```bash
-sudo apt install cmake ninja-build pkg-config libssl-dev libmagic-dev libsystemd-dev \
+sudo apt install cmake ninja-build pkg-config libssl-dev libmagic-dev libsystemd-dev libzstd-dev \
   libvterm-dev libavformat-dev libavcodec-dev libswscale-dev libswresample-dev libavutil-dev bubblewrap
 ```
 
@@ -83,14 +84,19 @@ ctest --test-dir build --output-on-failure
 
 Pass `-DORGNESS_BUILD_TESTS=OFF` if you want to skip fetching Catch2 and building `orgness_tests`.
 
+Optional diagnostic CMake flags:
+- `-DORGNESS_ENABLE_SANITIZERS=ON` — builds with ASan + LSan + UBSan (writing reports to `<build>/sanitizer-logs/` when errors occur).
+- `-DORGNESS_ENABLE_PROFILING=ON` — links gperftools `libprofiler` and enables `--profile <path>` (default `<build>/profiles/orgness.<pid>.prof`).
+
 ## Usage
 
 ```bash
-orgness [file.org] [--no-kitty] [--debug-keys] [--help]
+orgness [file.org] [--no-kitty] [--dangerous] [--debug-keys] [--help]
 ```
 
 - Opening a non-existent `.org` path initializes a fresh session pre-filled with `#+CWD:` and your default `#+PROFILE:`.
 - `--no-kitty` disables Kitty Graphics Protocol output for terminals without Kitty image support.
+- `--dangerous` starts in `Dangerous Mode` (auto-approves mutating tools and commands without prompting, while still enforcing `deny:` rules and built-in secret guards).
 - Diagnostics are logged to `journald`: `journalctl -t orgness -f` (control verbosity with `ORGNESS_LOG=debug`).
 
 ### Global Configuration (`~/.config/orgness/config.org`)
@@ -162,7 +168,7 @@ Press `?` or `F1` inside `orgness` at any time for the full interactive Org-mode
 | `Space` / `Alt+M` | Mark branches (or toggle checkbox/playback) · Create `MERGE` node |
 | `i` / `Alt+E` | Inline edit (`@` file & `/` skill completion) · Edit in `$EDITOR` |
 | `Alt+G` / `Alt+L` | Pick model profile (Session / Branch) · Edit node property |
-| `Alt+U` / `Alt+R` | Toggle `Plan Mode` (read-only) · Revert file checkpoint |
+| `Alt+U` / `Alt+Y` / `Alt+R` | Toggle `Plan Mode` (read-only) · Toggle `Dangerous Mode` (no-ask) · Revert checkpoint |
 | `Alt+S` / `Alt+O` / `t` | Schedule/deadline calendar · Schedule overview · Cycle `TODO`/`DONE` |
 | `Ctrl+R` / `y` | Run `#+begin_src` block (Org Babel) · Copy code block or URL |
 | `Alt+A` / `Alt+P` / `Alt+I` | Attach file · Paste clipboard PNG · Toggle inline media previews |

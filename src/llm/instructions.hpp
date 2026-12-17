@@ -19,6 +19,7 @@ struct SkillEntry {
   std::string body;
   std::filesystem::path source_path;
   bool builtin = false;
+  bool from_workspace = false;
 };
 
 std::filesystem::path DefaultAgentsOrgPath();

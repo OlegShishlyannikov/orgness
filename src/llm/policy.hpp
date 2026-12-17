@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,6 +23,7 @@ struct PolicyRule {
   PolicyEffect effect = PolicyEffect::Ask;
   std::string tool_glob;
   std::vector<std::string> arg_globs;
+  bool exact_arg_match = false;
 };
 
 struct PolicyDecision {
@@ -51,13 +53,15 @@ class PolicyEngine {
   // (~/.ssh, ~/.gnupg, ~/.password-store, or .env* secret files).
   static bool IsHardDeniedPath(const std::filesystem::path& path);
 
-  PolicyDecision Evaluate(std::string_view tool_name,
-                          const nlohmann::json& args,
-                          bool tool_requires_approval,
-                          const std::filesystem::path& workspace_dir,
-                          bool plan_mode,
-                          ToolApprovalMode approval_mode,
-                          const std::vector<PolicyRule>& session_rules = {}) const;
+  PolicyDecision Evaluate(
+      std::string_view tool_name,
+      const nlohmann::json& args,
+      bool tool_requires_approval,
+      const std::filesystem::path& workspace_dir,
+      bool plan_mode,
+      ToolApprovalMode approval_mode,
+      const std::vector<PolicyRule>& session_rules = {},
+      std::optional<bool> tool_is_mutating = std::nullopt) const;
 
   const std::vector<PolicyRule>& Rules() const { return rules_; }
 

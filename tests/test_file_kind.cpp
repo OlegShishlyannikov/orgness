@@ -5,25 +5,14 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "test_temp_dir.hpp"
 #include "util/file_kind.hpp"
 
 using namespace orgness::util;
 
 namespace {
 
-struct TempDir {
-  std::filesystem::path path;
-  explicit TempDir(const char* name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-    std::filesystem::create_directories(path);
-  }
-  ~TempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using TempDir = orgness::test::ScopedTempDir;
 
 void WriteBytes(const std::filesystem::path& p, std::string_view data) {
   std::ofstream out(p, std::ios::binary);

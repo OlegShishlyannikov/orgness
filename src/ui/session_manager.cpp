@@ -2,6 +2,8 @@
 
 #include "org/document.hpp"
 #include "org/parser.hpp"
+#include "util/atomic_fs.hpp"
+#include "util/text.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -18,45 +20,6 @@ namespace {
 
 namespace fs = std::filesystem;
 constexpr size_t kMaxRecentSessions = 50;
-
-std::string FoldLowerUtf8(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (size_t i = 0; i < s.size();) {
-    const unsigned char c = static_cast<unsigned char>(s[i]);
-    if (c < 0x80) {
-      out.push_back(static_cast<char>(std::tolower(c)));
-      ++i;
-      continue;
-    }
-    // Fold Cyrillic uppercase А..Я (D0 90..AF) -> а..п (D0 B0..BF) / р..я (D1 80..8F),
-    // and Ё (D0 81) -> ё (D1 91).
-    if (i + 1 < s.size() && c == 0xD0) {
-      const unsigned char c2 = static_cast<unsigned char>(s[i + 1]);
-      if (c2 == 0x81) {
-        out.push_back(static_cast<char>(0xD1));
-        out.push_back(static_cast<char>(0x91));
-        i += 2;
-        continue;
-      }
-      if (c2 >= 0x90 && c2 <= 0x9F) {
-        out.push_back(static_cast<char>(0xD0));
-        out.push_back(static_cast<char>(c2 + 0x20));
-        i += 2;
-        continue;
-      }
-      if (c2 >= 0xA0 && c2 <= 0xAF) {
-        out.push_back(static_cast<char>(0xD1));
-        out.push_back(static_cast<char>(c2 - 0x20));
-        i += 2;
-        continue;
-      }
-    }
-    out.push_back(static_cast<char>(c));
-    ++i;
-  }
-  return out;
-}
 
 std::string CurrentIsoTimestamp() {
   const std::time_t now = std::time(nullptr);
@@ -77,13 +40,7 @@ std::string CurrentDateSlug() {
 }
 
 std::string ExpandLeadingTilde(std::string_view raw) {
-  if (raw == "~" || raw.starts_with("~/")) {
-    if (const char* home = std::getenv("HOME");
-        home != nullptr && home[0] != '\0') {
-      return std::string(home) + std::string(raw.substr(1));
-    }
-  }
-  return std::string(raw);
+  return util::ExpandTilde(raw).string();
 }
 
 std::string CanonicalKey(const fs::path& p) {
@@ -99,16 +56,8 @@ std::string ReadTitleFromOrgFile(const fs::path& path) {
   }
   std::string line;
   for (int i = 0; i < 20 && std::getline(in, line); ++i) {
-    if (line.size() > 8 &&
-        org::EqualsIgnoreCaseAscii(std::string_view(line).substr(0, 8),
-                                   "#+TITLE:")) {
-      std::string_view v = std::string_view(line).substr(8);
-      while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) {
-        v.remove_prefix(1);
-      }
-      while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) {
-        v.remove_suffix(1);
-      }
+    if (util::StartsWithIgnoreCaseAscii(line, "#+TITLE:")) {
+      const std::string_view v = util::TrimAllWs(std::string_view(line).substr(8));
       if (!v.empty()) {
         return std::string(v);
       }
@@ -463,7 +412,7 @@ std::vector<CrossSessionHit> SearchAcrossSessions(
   if (query.empty() || max_hits == 0) {
     return hits;
   }
-  const std::string needle = FoldLowerUtf8(query);
+  const std::string needle = util::FoldCaseUtf8(query);
   if (needle.empty()) {
     return hits;
   }
@@ -500,7 +449,7 @@ std::vector<CrossSessionHit> SearchAcrossSessions(
         stack.push_back(*it);
       }
 
-      const std::string low_title = FoldLowerUtf8(n->title);
+      const std::string low_title = util::FoldCaseUtf8(n->title);
       const size_t tpos = low_title.find(needle);
       if (tpos != std::string::npos) {
         hits.push_back(CrossSessionHit{
@@ -508,7 +457,7 @@ std::vector<CrossSessionHit> SearchAcrossSessions(
             MakeSnippet(n->title, std::min(tpos, n->title.size()))});
         continue;
       }
-      const std::string low_body = FoldLowerUtf8(n->body);
+      const std::string low_body = util::FoldCaseUtf8(n->body);
       const size_t bpos = low_body.find(needle);
       if (bpos != std::string::npos) {
         // Approximate byte offset in original body (same length for ASCII/Cyrillic).

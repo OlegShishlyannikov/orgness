@@ -1,11 +1,17 @@
 build/
+build-*/
 .cache/
 .orgness/
 compile_commands.json
 testcwd/
+*.prof
+*.pprof
+sanitizer-logs/
+profiles/
 examples/demo.org
 examples/*-session.org
 examples/demo.artifacts/babel-*.png
+examples/demo.artifacts/clip-*.png
 examples/demo.artifacts/tool-*.txt
 examples/demo.artifacts/tool-*.log
 examples/demo.artifacts/checkpoints/

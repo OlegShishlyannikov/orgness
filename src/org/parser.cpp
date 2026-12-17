@@ -1,4 +1,7 @@
 #include "org/parser.hpp"
+#include "org/doc_history.hpp"
+#include "util/atomic_fs.hpp"
+#include "util/text.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -11,33 +14,6 @@ namespace orgness::org {
 
 namespace {
 
-std::string_view TrimLeft(std::string_view sv) {
-  size_t i = 0;
-  while (i < sv.size() && (sv[i] == ' ' || sv[i] == '\t')) {
-    ++i;
-  }
-  return sv.substr(i);
-}
-
-std::string_view TrimRight(std::string_view sv) {
-  size_t n = sv.size();
-  while (n > 0 && (sv[n - 1] == ' ' || sv[n - 1] == '\t')) {
-    --n;
-  }
-  return sv.substr(0, n);
-}
-
-std::string_view Trim(std::string_view sv) {
-  return TrimRight(TrimLeft(sv));
-}
-
-bool StartsWithIgnoreCaseAscii(std::string_view sv, std::string_view prefix) {
-  if (sv.size() < prefix.size()) {
-    return false;
-  }
-  return EqualsIgnoreCaseAscii(sv.substr(0, prefix.size()), prefix);
-}
-
 struct ParsedHeading {
   int level = 0;
   NodeKind kind = NodeKind::Raw;
@@ -47,12 +23,13 @@ struct ParsedHeading {
 
 bool IsValidTagChar(char c) {
   const unsigned char uc = static_cast<unsigned char>(c);
-  return std::isalnum(uc) || c == '_' || c == '@' || c == '#' || c == '%';
+  return std::isalnum(uc) || uc >= 0x80 || c == '_' || c == '@' || c == '#' ||
+         c == '%';
 }
 
 bool TryParseTags(std::string_view& heading_rest,
                   std::vector<std::string>& out_tags) {
-  const std::string_view trimmed = TrimRight(heading_rest);
+  const std::string_view trimmed = util::TrimRightWs(heading_rest);
   if (trimmed.size() < 3 || trimmed.back() != ':') {
     return false;
   }
@@ -84,7 +61,7 @@ bool TryParseTags(std::string_view& heading_rest,
   if (parsed.empty()) {
     return false;
   }
-  heading_rest = TrimRight(trimmed.substr(0, pos));
+  heading_rest = util::TrimRightWs(trimmed.substr(0, pos));
   out_tags = std::move(parsed);
   return true;
 }
@@ -110,9 +87,9 @@ std::optional<ParsedHeading> TryParseHeading(std::string_view line) {
   }
   ParsedHeading h;
   h.level = static_cast<int>(stars);
-  std::string_view rest = TrimLeft(line.substr(stars + 1));
+  std::string_view rest = util::TrimLeftWs(line.substr(stars + 1));
   TryParseTags(rest, h.tags);
-  rest = Trim(rest);
+  rest = util::TrimWs(rest);
 
   size_t sep = 0;
   while (sep < rest.size() && rest[sep] != ' ' && rest[sep] != '\t') {
@@ -121,7 +98,7 @@ std::optional<ParsedHeading> TryParseHeading(std::string_view line) {
   const NodeKind kind = MatchKeyword(rest.substr(0, sep));
   h.kind = kind;
   if (kind != NodeKind::Raw) {
-    h.title = std::string(Trim(rest.substr(sep)));
+    h.title = std::string(util::TrimWs(rest.substr(sep)));
   } else {
     h.title = std::string(rest);
   }
@@ -129,12 +106,12 @@ std::optional<ParsedHeading> TryParseHeading(std::string_view line) {
 }
 
 bool TryParseDrawerStart(std::string_view line, std::string& out_name) {
-  const std::string_view trimmed = Trim(line);
+  const std::string_view trimmed = util::TrimWs(line);
   if (trimmed.size() < 3 || trimmed.front() != ':' || trimmed.back() != ':') {
     return false;
   }
   const std::string_view inner = trimmed.substr(1, trimmed.size() - 2);
-  if (EqualsIgnoreCaseAscii(inner, "END")) {
+  if (util::EqualsIgnoreCaseAscii(inner, "END")) {
     return false;
   }
   for (char c : inner) {
@@ -148,20 +125,20 @@ bool TryParseDrawerStart(std::string_view line, std::string& out_name) {
 }
 
 bool IsDrawerEnd(std::string_view line) {
-  return EqualsIgnoreCaseAscii(Trim(line), ":END:");
+  return util::EqualsIgnoreCaseAscii(util::TrimWs(line), ":END:");
 }
 
 bool IsPlanningLine(std::string_view line) {
-  const std::string_view t = TrimLeft(line);
-  return StartsWithIgnoreCaseAscii(t, "SCHEDULED:") ||
-         StartsWithIgnoreCaseAscii(t, "DEADLINE:") ||
-         StartsWithIgnoreCaseAscii(t, "CLOSED:");
+  const std::string_view t = util::TrimLeftWs(line);
+  return util::StartsWithIgnoreCaseAscii(t, "SCHEDULED:") ||
+         util::StartsWithIgnoreCaseAscii(t, "DEADLINE:") ||
+         util::StartsWithIgnoreCaseAscii(t, "CLOSED:");
 }
 
 bool TryParsePropertyLine(std::string_view line,
                           std::string& key,
                           std::string& value) {
-  const std::string_view t = Trim(line);
+  const std::string_view t = util::TrimWs(line);
   if (t.size() < 3 || t.front() != ':') {
     return false;
   }
@@ -170,7 +147,7 @@ bool TryParsePropertyLine(std::string_view line,
     return false;
   }
   key = std::string(t.substr(1, close - 1));
-  value = std::string(Trim(t.substr(close + 1)));
+  value = std::string(util::TrimWs(t.substr(close + 1)));
   return true;
 }
 
@@ -180,9 +157,9 @@ struct BlockHeader {
 };
 
 std::optional<BlockHeader> TryParseBlockBegin(std::string_view line) {
-  const std::string_view t = Trim(line);
+  const std::string_view t = util::TrimWs(line);
   constexpr std::string_view kPrefix = "#+begin_";
-  if (!StartsWithIgnoreCaseAscii(t, kPrefix)) {
+  if (!util::StartsWithIgnoreCaseAscii(t, kPrefix)) {
     return std::nullopt;
   }
   const std::string_view rest = t.substr(kPrefix.size());
@@ -195,17 +172,46 @@ std::optional<BlockHeader> TryParseBlockBegin(std::string_view line) {
   }
   BlockHeader bh;
   bh.kind = std::string(rest.substr(0, sep));
-  bh.params = std::string(Trim(rest.substr(sep)));
+  bh.params = std::string(util::TrimWs(rest.substr(sep)));
   return bh;
 }
 
 bool IsBlockEnd(std::string_view line, std::string_view block_kind) {
-  const std::string_view t = Trim(line);
+  const std::string_view t = util::TrimWs(line);
   constexpr std::string_view kPrefix = "#+end_";
-  if (!StartsWithIgnoreCaseAscii(t, kPrefix)) {
+  if (!util::StartsWithIgnoreCaseAscii(t, kPrefix)) {
     return false;
   }
-  return EqualsIgnoreCaseAscii(Trim(t.substr(kPrefix.size())), block_kind);
+  return util::EqualsIgnoreCaseAscii(util::TrimWs(t.substr(kPrefix.size())),
+                                     block_kind);
+}
+
+bool HasMatchingBlockEnd(std::string_view content,
+                         size_t start_pos,
+                         std::string_view kind) {
+  size_t pos = start_pos;
+  while (pos <= content.size()) {
+    size_t nl = content.find('\n', pos);
+    const bool at_eof = (nl == std::string_view::npos);
+    if (at_eof) {
+      nl = content.size();
+    }
+    if (at_eof && pos == content.size()) {
+      break;
+    }
+    std::string_view line = content.substr(pos, nl - pos);
+    if (!line.empty() && line.back() == '\r') {
+      line.remove_suffix(1);
+    }
+    if (IsBlockEnd(line, kind)) {
+      return true;
+    }
+    if (at_eof) {
+      break;
+    }
+    pos = nl + 1;
+  }
+  return false;
 }
 
 std::string JoinLines(const std::vector<std::string>& lines) {
@@ -230,7 +236,7 @@ void AppendTextBlock(std::string& target, const std::string& addition) {
 }
 
 void TrimTrailingBlankLines(std::vector<std::string>& lines) {
-  while (!lines.empty() && Trim(lines.back()).empty()) {
+  while (!lines.empty() && util::TrimWs(lines.back()).empty()) {
     lines.pop_back();
   }
 }
@@ -245,7 +251,12 @@ void RekeyNode(OrgDocument& doc,
   }
   std::string final_id = desired_id;
   if (doc.nodes.contains(final_id)) {
-    final_id += "#line_" + std::to_string(heading_line);
+    final_id = desired_id + "#line_" + std::to_string(heading_line);
+    size_t suffix = 2;
+    while (doc.nodes.contains(final_id)) {
+      final_id = desired_id + "#line_" + std::to_string(heading_line) + "_" +
+                 std::to_string(suffix++);
+    }
   }
   auto handle = doc.nodes.extract(current_id);
   if (handle.empty()) {
@@ -274,7 +285,9 @@ void RekeyNode(OrgDocument& doc,
 
 }  // namespace
 
-std::string UnescapeOrgLine(std::string_view line, bool block_mode) {
+std::string UnescapeOrgLine(std::string_view line,
+                            bool block_mode,
+                            bool drawer_mode) {
   const size_t pos = line.find_first_not_of(" \t");
   if (pos == std::string_view::npos || line[pos] != ',') {
     return std::string(line);
@@ -288,7 +301,10 @@ std::string UnescapeOrgLine(std::string_view line, bool block_mode) {
     if (after_commas < line.size() &&
         (line[after_commas] == '*' ||
          (after_commas + 1 < line.size() && line[after_commas] == '#' &&
-          line[after_commas + 1] == '+'))) {
+          line[after_commas + 1] == '+') ||
+         (drawer_mode &&
+          util::EqualsIgnoreCaseAscii(
+              util::TrimRightWs(line.substr(after_commas)), ":END:")))) {
       should_strip = true;
     }
   } else {
@@ -311,9 +327,17 @@ std::string UnescapeOrgLine(std::string_view line, bool block_mode) {
   return out;
 }
 
-OrgDocument ParseOrg(std::string_view content) {
+OrgDocument ParseOrg(std::string_view raw_input) {
   OrgDocument doc;
-  doc.raw_source.assign(content);
+  ExtractedUndoDrawer extracted = ExtractUndoTreeDrawer(raw_input);
+  if (extracted.found) {
+    doc.raw_disk_source.assign(raw_input);
+    doc.embedded_undo_tree_blob = std::move(extracted.base64_payload);
+    doc.raw_source = std::move(extracted.clean_source);
+  } else {
+    doc.raw_source.assign(raw_input);
+  }
+  const std::string_view content = doc.raw_source;
 
   enum class State {
     Preamble,
@@ -481,22 +505,41 @@ OrgDocument ParseOrg(std::string_view content) {
         }
         thinking_lines.clear();
         state = State::Body;
-      } else {
-        thinking_lines.push_back(UnescapeOrgLine(line, /*block_mode=*/true));
+        continue;
       }
-      continue;
+      if (TryParseHeading(line).has_value()) {
+        // Recover cleanly from an unclosed :THINKING: drawer at the next heading.
+        if (auto* node = doc.Find(current_id)) {
+          AppendTextBlock(node->thinking, JoinLines(thinking_lines));
+        }
+        thinking_lines.clear();
+        state = State::Body;
+      } else {
+        thinking_lines.push_back(
+            UnescapeOrgLine(line, /*block_mode=*/true, /*drawer_mode=*/true));
+        continue;
+      }
     }
 
     if (state == State::ExtraDrawer) {
-      drawer_lines.emplace_back(line);
-      if (IsDrawerEnd(line)) {
+      if (TryParseHeading(line).has_value()) {
+        // Recover cleanly from an unclosed extra drawer at the next heading.
         if (auto* node = doc.Find(current_id)) {
           node->extra_drawers.push_back(JoinLines(drawer_lines));
         }
         drawer_lines.clear();
         state = State::Body;
+      } else {
+        drawer_lines.emplace_back(line);
+        if (IsDrawerEnd(line)) {
+          if (auto* node = doc.Find(current_id)) {
+            node->extra_drawers.push_back(JoinLines(drawer_lines));
+          }
+          drawer_lines.clear();
+          state = State::Body;
+        }
+        continue;
       }
-      continue;
     }
 
     if (auto heading = TryParseHeading(line)) {
@@ -539,7 +582,8 @@ OrgDocument ParseOrg(std::string_view content) {
           const std::string_view key = line.substr(2, colon - 2);
           if (key.find(' ') == std::string_view::npos) {
             doc.file_keywords.emplace_back(
-                ToUpperAscii(key), std::string(Trim(line.substr(colon + 1))));
+                util::ToUpperAscii(key),
+                std::string(util::TrimWs(line.substr(colon + 1))));
           }
         }
       }
@@ -547,7 +591,8 @@ OrgDocument ParseOrg(std::string_view content) {
     }
 
     // State::Body
-    if (allow_properties && EqualsIgnoreCaseAscii(Trim(line), ":PROPERTIES:")) {
+    if (allow_properties &&
+        util::EqualsIgnoreCaseAscii(util::TrimWs(line), ":PROPERTIES:")) {
       allow_properties = false;
       state = State::Properties;
       continue;
@@ -560,7 +605,7 @@ OrgDocument ParseOrg(std::string_view content) {
 
     std::string drawer_name;
     if (TryParseDrawerStart(line, drawer_name)) {
-      if (EqualsIgnoreCaseAscii(drawer_name, "THINKING")) {
+      if (util::EqualsIgnoreCaseAscii(drawer_name, "THINKING")) {
         thinking_lines.clear();
         state = State::ThinkingDrawer;
       } else {
@@ -571,22 +616,38 @@ OrgDocument ParseOrg(std::string_view content) {
       continue;
     }
 
-    if (auto bh = TryParseBlockBegin(line)) {
-      const auto* node = doc.Find(current_id);
+    if (auto bh = TryParseBlockBegin(line);
+        bh.has_value() && HasMatchingBlockEnd(content, line_start, bh->kind)) {
+      auto* node = doc.Find(current_id);
       block_kind = std::move(bh->kind);
       block_open_line = std::string(line);
       block_lines.clear();
       block_target = BlockTarget::BodyVerbatim;
       if (node && node->kind == NodeKind::Tool) {
-        if (EqualsIgnoreCaseAscii(block_kind, "src") &&
-            bh->params.find(":type tool_args") != std::string::npos) {
+        const std::string params_low = util::ToLowerAscii(bh->params);
+        const bool is_tool_args =
+            params_low.find(":type tool_args") != std::string::npos;
+        const bool is_tool_preview =
+            params_low.find(":type tool_result_preview") != std::string::npos;
+        const bool is_tool_res =
+            is_tool_preview ||
+            params_low.find(":type tool_result") != std::string::npos;
+        if (util::EqualsIgnoreCaseAscii(block_kind, "src") && is_tool_args) {
           block_target = BlockTarget::ToolArgs;
-        } else if (EqualsIgnoreCaseAscii(block_kind, "example") &&
-                   (bh->params.find(":type tool_result_preview") !=
-                        std::string::npos ||
-                    bh->params.find(":type tool_result") !=
-                        std::string::npos)) {
+        } else if ((util::EqualsIgnoreCaseAscii(block_kind, "example") ||
+                    util::EqualsIgnoreCaseAscii(block_kind, "src")) &&
+                   is_tool_res) {
           block_target = BlockTarget::ToolResult;
+          if (is_tool_preview) {
+            node->tool_result_truncated = true;
+          }
+          if (util::EqualsIgnoreCaseAscii(block_kind, "src")) {
+            const std::string_view psv = util::TrimAllWs(bh->params);
+            const size_t sp = psv.find_first_of(" \t");
+            if (sp != std::string_view::npos && !psv.starts_with(':')) {
+              node->tool_result_lang = std::string(psv.substr(0, sp));
+            }
+          }
         }
       }
       state = State::Block;
@@ -607,11 +668,11 @@ OrgDocument ParseOrg(std::string_view content) {
   for (auto& [id, node] : doc.nodes) {
     (void)id;
     if (const auto prop = GetProperty(node, "COLLAPSED")) {
-      if (EqualsIgnoreCaseAscii(*prop, "t") ||
-          EqualsIgnoreCaseAscii(*prop, "true") || *prop == "1") {
+      if (util::EqualsIgnoreCaseAscii(*prop, "t") ||
+          util::EqualsIgnoreCaseAscii(*prop, "true") || *prop == "1") {
         node.collapsed = true;
-      } else if (EqualsIgnoreCaseAscii(*prop, "nil") ||
-                 EqualsIgnoreCaseAscii(*prop, "false") || *prop == "0") {
+      } else if (util::EqualsIgnoreCaseAscii(*prop, "nil") ||
+                 util::EqualsIgnoreCaseAscii(*prop, "false") || *prop == "0") {
         node.collapsed = false;
       }
     } else if (node.kind == NodeKind::Assistant) {
@@ -628,16 +689,11 @@ OrgDocument ParseOrg(std::string_view content) {
 }
 
 ParseFileResult ParseOrgFile(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    return {std::nullopt, "cannot open file: " + path.string()};
+  auto content = util::ReadFileAll(path);
+  if (!content) {
+    return {std::nullopt, content.error().message};
   }
-  std::ostringstream ss;
-  ss << in.rdbuf();
-  if (in.bad()) {
-    return {std::nullopt, "failed reading file: " + path.string()};
-  }
-  return {ParseOrg(ss.str()), ""};
+  return {ParseOrg(*content), ""};
 }
 
 }  // namespace orgness::org

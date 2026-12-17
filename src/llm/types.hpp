@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,7 @@ struct Message {
   std::string tool_name;
   bool is_tool_error = false;
   std::string thinking = {};
+  std::string thinking_signature = {};
 };
 
 struct ToolSpec {
@@ -55,6 +57,10 @@ struct ToolSpec {
   std::string description;
   nlohmann::json input_schema = nlohmann::json::object();
   bool requires_approval = false;
+  // When set, overrides whether Plan Mode / SCHEDULE_TOOLS=readonly treats
+  // this tool as mutating independently of interactive approval prompts
+  // (e.g. MCP servers configured with :APPROVAL: auto are still mutating).
+  std::optional<bool> is_mutating = std::nullopt;
 };
 
 struct Usage {
@@ -92,6 +98,7 @@ struct TurnResult {
   StopReason stop_reason = StopReason::EndTurn;
   int http_status = 0;
   std::string error;
+  std::string thinking_signature = {};
 };
 
 }  // namespace orgness::llm

@@ -1,13 +1,16 @@
 #include "llm/context.hpp"
 #include "llm/policy.hpp"
 #include "org/schedule.hpp"
+#include "util/atomic_fs.hpp"
+#include "util/codec.hpp"
 #include "util/file_kind.hpp"
+#include "util/text.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
-#include <functional>
 #include <map>
+#include <ranges>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -18,43 +21,6 @@ namespace {
 
 constexpr size_t kMaxImageBytes = 10 * 1024 * 1024;
 constexpr size_t kMaxImagesPerMessage = 4;
-
-std::string Base64Encode(std::string_view bytes) {
-  static constexpr char kTab[] =
-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve(((bytes.size() + 2) / 3) * 4);
-  size_t i = 0;
-  while (i + 3 <= bytes.size()) {
-    const uint32_t v =
-        (static_cast<uint32_t>(static_cast<unsigned char>(bytes[i])) << 16) |
-        (static_cast<uint32_t>(static_cast<unsigned char>(bytes[i + 1])) << 8) |
-        static_cast<uint32_t>(static_cast<unsigned char>(bytes[i + 2]));
-    out.push_back(kTab[(v >> 18) & 0x3F]);
-    out.push_back(kTab[(v >> 12) & 0x3F]);
-    out.push_back(kTab[(v >> 6) & 0x3F]);
-    out.push_back(kTab[v & 0x3F]);
-    i += 3;
-  }
-  const size_t rem = bytes.size() - i;
-  if (rem == 1) {
-    const uint32_t v =
-        static_cast<uint32_t>(static_cast<unsigned char>(bytes[i])) << 16;
-    out.push_back(kTab[(v >> 18) & 0x3F]);
-    out.push_back(kTab[(v >> 12) & 0x3F]);
-    out.push_back('=');
-    out.push_back('=');
-  } else if (rem == 2) {
-    const uint32_t v =
-        (static_cast<uint32_t>(static_cast<unsigned char>(bytes[i])) << 16) |
-        (static_cast<uint32_t>(static_cast<unsigned char>(bytes[i + 1])) << 8);
-    out.push_back(kTab[(v >> 18) & 0x3F]);
-    out.push_back(kTab[(v >> 12) & 0x3F]);
-    out.push_back(kTab[(v >> 6) & 0x3F]);
-    out.push_back('=');
-  }
-  return out;
-}
 
 bool IsSupportedVisionMime(std::string_view mime) {
   return mime == "image/png" || mime == "image/jpeg" || mime == "image/webp" ||
@@ -167,7 +133,7 @@ std::string RenderNodeWithRawChildren(const org::OrgDocument& doc,
   for (const auto& cid : node.children) {
     const org::OrgNode* child = doc.Find(cid);
     if (child && child->kind == org::NodeKind::Raw && !IsExcluded(*child) &&
-        org::IsPureRawSubtree(doc, cid)) {
+        (node.kind == org::NodeKind::User || org::IsPureRawSubtree(doc, cid))) {
       AppendRawSubtree(doc, cid, out, visited);
     }
   }
@@ -181,8 +147,10 @@ std::string RenderAssistantBodyWithRawChildren(const org::OrgDocument& doc,
   visited.insert(node.id);
   for (const auto& cid : node.children) {
     const org::OrgNode* child = doc.Find(cid);
-    if (child && child->kind == org::NodeKind::Raw && !IsExcluded(*child) &&
-        org::IsPureRawSubtree(doc, cid)) {
+    // Raw subheadings under ASSISTANT are part of the assistant's own prose;
+    // AppendRawSubtree stops recursion at non-Raw dialogue branches nested
+    // underneath them.
+    if (child && child->kind == org::NodeKind::Raw && !IsExcluded(*child)) {
       AppendRawSubtree(doc, cid, out, visited);
     }
   }
@@ -209,7 +177,7 @@ void ExtractImageAttachments(std::string_view text,
            (trimmed.front() == ' ' || trimmed.front() == '\t')) {
       trimmed.remove_prefix(1);
     }
-    const std::string up = org::ToUpperAscii(trimmed);
+    const std::string up = util::ToUpperAscii(trimmed);
     if (up.starts_with("#+BEGIN_")) {
       in_block = true;
     } else if (up.starts_with("#+END_")) {
@@ -237,17 +205,36 @@ void ExtractImageAttachments(std::string_view text,
                   util::ProbeFileLink(inner, session_dir, fallback_dir);
               if (probe.kind == util::FileKind::Image &&
                   IsSupportedVisionMime(probe.mime)) {
-                const std::string key = probe.path.string();
-                std::error_code ec;
-                const auto fsz = std::filesystem::file_size(probe.path, ec);
-                if (!ec && fsz > 0 && fsz <= kMaxImageBytes &&
-                    seen_paths.insert(key).second) {
-                  std::ifstream in(probe.path, std::ios::binary);
-                  std::string bytes(static_cast<size_t>(fsz), '\0');
-                  if (in.read(bytes.data(), static_cast<std::streamsize>(fsz))) {
-                    const std::string mime = util::DetectMimeFromBytes(bytes);
-                    if (IsSupportedVisionMime(mime)) {
-                      out.push_back({mime, Base64Encode(bytes)});
+                // Confine image attachments to session_dir / fallback_dir and
+                // block sensitive credential paths so untrusted links cannot
+                // exfiltrate local files outside the workspace.
+                bool allowed = !PolicyEngine::IsHardDeniedPath(probe.path);
+                if (allowed && (!session_dir.empty() || !fallback_dir.empty())) {
+                  const bool in_session =
+                      !session_dir.empty() &&
+                      util::ResolveWithinWorkspace(session_dir,
+                                                   probe.path.string())
+                          .has_value();
+                  const bool in_fallback =
+                      !fallback_dir.empty() &&
+                      util::ResolveWithinWorkspace(fallback_dir,
+                                                   probe.path.string())
+                          .has_value();
+                  allowed = in_session || in_fallback;
+                }
+                if (allowed) {
+                  const std::string key = probe.path.string();
+                  std::error_code ec;
+                  const auto fsz = std::filesystem::file_size(probe.path, ec);
+                  if (!ec && fsz > 0 && fsz <= kMaxImageBytes &&
+                      seen_paths.insert(key).second) {
+                    if (auto bytes = util::ReadFileAll(probe.path);
+                        bytes && !bytes->empty() &&
+                        bytes->size() <= kMaxImageBytes) {
+                      const std::string mime = util::DetectMimeFromBytes(*bytes);
+                      if (IsSupportedVisionMime(mime)) {
+                        out.push_back({mime, util::Base64Encode(*bytes)});
+                      }
                     }
                   }
                 }
@@ -290,7 +277,8 @@ void PushMessage(std::vector<Message>& messages, Message msg) {
 void AppendAssistantMessages(const org::OrgDocument& doc,
                              const org::OrgNode& node,
                              std::vector<Message>& out) {
-  if (IsExcluded(node) || node.status == org::NodeStatus::Running) {
+  if (IsExcluded(node) || node.status == org::NodeStatus::Running ||
+      node.status == org::NodeStatus::Error) {
     return;
   }
   struct StepGroup {
@@ -378,12 +366,15 @@ void AppendAssistantMessages(const org::OrgDocument& doc,
     }
   }
 
-  const std::string rendered_body = RenderAssistantBodyWithRawChildren(doc, node);
-  if (!rendered_body.empty()) {
-    Message final_msg;
-    final_msg.role = Role::Assistant;
-    final_msg.text = rendered_body;
-    PushMessage(out, std::move(final_msg));
+  if (node.status != org::NodeStatus::Error) {
+    const std::string rendered_body =
+        RenderAssistantBodyWithRawChildren(doc, node);
+    if (!rendered_body.empty()) {
+      Message final_msg;
+      final_msg.role = Role::Assistant;
+      final_msg.text = rendered_body;
+      PushMessage(out, std::move(final_msg));
+    }
   }
 }
 
@@ -425,7 +416,8 @@ std::string FormatBranchNodeSnippet(const org::OrgDocument& doc,
     return "[USER] " + RenderNodeWithRawChildren(doc, node);
   }
   if (node.kind == org::NodeKind::Assistant) {
-    if (node.status == org::NodeStatus::Running) {
+    if (node.status == org::NodeStatus::Running ||
+        node.status == org::NodeStatus::Error) {
       return {};
     }
     const std::string rendered = RenderAssistantBodyWithRawChildren(doc, node);
@@ -439,144 +431,106 @@ std::string FormatBranchNodeSnippet(const org::OrgDocument& doc,
   return {};
 }
 
-}  // namespace
+bool IsActiveSummaryBarrier(const org::OrgNode& n) {
+  return n.kind == org::NodeKind::Summary && !IsExcluded(n) &&
+         n.status != org::NodeStatus::Running &&
+         n.status != org::NodeStatus::Error &&
+         n.status != org::NodeStatus::Cancelled &&
+         !util::TrimAllWs(n.body).empty();
+}
 
-ContextResult BuildContext(const org::OrgDocument& doc,
-                           std::string_view target_node_id,
-                           const std::filesystem::path& session_dir,
-                           const std::filesystem::path& fallback_dir,
-                           bool merge_leaf_only,
-                           bool include_org_tools_hint,
-                           std::string_view extra_system_prompt) {
-  ContextResult result;
-  const org::OrgNode* target = doc.Find(target_node_id);
-  if (!target) {
-    return result;
+class ContextBuilder {
+ public:
+  ContextBuilder(const org::OrgDocument& d,
+                 const std::filesystem::path& sdir,
+                 const std::filesystem::path& fdir,
+                 bool leaf_only,
+                 bool org_tools_hint,
+                 std::string_view extra_sys)
+      : doc_(d),
+        session_dir_(sdir),
+        fallback_dir_(fdir),
+        merge_leaf_only_(leaf_only),
+        include_org_tools_hint_(org_tools_hint),
+        extra_system_prompt_(extra_sys) {}
+
+  ContextResult Run(const org::OrgNode& target) {
+    BuildDocOrder();
+    CollectReachable(target.id, /*stop_at_summary=*/false, full_ancestor_dag_);
+    CollectReachable(target.id, /*stop_at_summary=*/true, target_dag_);
+    CollectSystemAndPinned(target);
+    AssembleSystemPrompt(target);
+    EmitPinnedContext();
+    EmitDag(target.id);
+    return std::move(result_);
   }
 
-  std::unordered_map<std::string, size_t> doc_order;
-  std::unordered_set<std::string> order_seen;
-  std::function<void(const std::string&)> assign_order =
-      [&](const std::string& id) {
-        if (!order_seen.insert(id).second) {
-          return;
-        }
-        doc_order.emplace(id, doc_order.size());
-        if (const org::OrgNode* n = doc.Find(id)) {
-          for (const auto& cid : n->children) {
-            assign_order(cid);
-          }
-        }
-      };
-  for (const auto& rid : doc.root_ids) {
-    assign_order(rid);
+ private:
+  void BuildDocOrder() {
+    doc_order_.reserve(doc_.nodes.size());
+    org::TraversePreOrder(doc_, [&](const org::OrgNode& n) {
+      doc_order_.emplace(n.id, doc_order_.size());
+    });
   }
 
-  auto sort_by_order = [&](std::vector<std::string>& ids) {
-    std::sort(ids.begin(), ids.end(),
-              [&](const std::string& a, const std::string& b) {
-                const auto ia = doc_order.find(a);
-                const auto ib = doc_order.find(b);
-                const size_t oa = (ia == doc_order.end()) ? SIZE_MAX : ia->second;
-                const size_t ob = (ib == doc_order.end()) ? SIZE_MAX : ib->second;
-                return oa < ob;
-              });
-  };
+  void SortByOrder(std::vector<std::string>& ids) const {
+    std::ranges::sort(ids, [&](const std::string& a, const std::string& b) {
+      const auto ia = doc_order_.find(a);
+      const auto ib = doc_order_.find(b);
+      const size_t oa = (ia == doc_order_.end()) ? SIZE_MAX : ia->second;
+      const size_t ob = (ib == doc_order_.end()) ? SIZE_MAX : ib->second;
+      return oa < ob;
+    });
+  }
 
   // Full ancestor DAG for SYSTEM inheritance vs active dialogue DAG that stops
   // climbing past non-excluded SUMMARY checkpoints (so :pin: nodes above a
   // summary still survive compaction via <pinned_context>).
-  std::function<void(const std::string&, std::unordered_set<std::string>&)>
-      collect_reachable_full =
-          [&](const std::string& id, std::unordered_set<std::string>& out) {
-            if (!out.insert(id).second) {
-              return;
-            }
-            const org::OrgNode* n = doc.Find(id);
-            if (!n) {
-              return;
-            }
-            for (const auto& pid : EffectiveParents(doc, *n)) {
-              collect_reachable_full(pid, out);
-            }
-          };
-
-  std::function<void(const std::string&, std::unordered_set<std::string>&)>
-      collect_reachable =
-          [&](const std::string& id, std::unordered_set<std::string>& out) {
-            if (!out.insert(id).second) {
-              return;
-            }
-            const org::OrgNode* n = doc.Find(id);
-            if (!n) {
-              return;
-            }
-            if (n->kind == org::NodeKind::Summary && !IsExcluded(*n)) {
-              return;
-            }
-            for (const auto& pid : EffectiveParents(doc, *n)) {
-              collect_reachable(pid, out);
-            }
-          };
-
-  std::unordered_set<std::string> full_ancestor_dag;
-  collect_reachable_full(target->id, full_ancestor_dag);
-  std::unordered_set<std::string> target_dag;
-  collect_reachable(target->id, target_dag);
-
-  // Assemble system prompt: #+SYSTEM: keywords + preceding root SYSTEM nodes +
-  // SYSTEM nodes anywhere on target_dag (deduplicated in document order).
-  std::vector<std::string> system_parts;
-  for (const auto& [k, v] : doc.file_keywords) {
-    if (org::EqualsIgnoreCaseAscii(k, "SYSTEM") && !v.empty()) {
-      system_parts.push_back(v);
+  void CollectReachable(std::string_view id,
+                        bool stop_at_summary,
+                        std::unordered_set<std::string>& out) const {
+    if (!out.emplace(id).second) {
+      return;
+    }
+    const org::OrgNode* n = doc_.Find(id);
+    if (!n) {
+      return;
+    }
+    if (stop_at_summary && IsActiveSummaryBarrier(*n)) {
+      return;
+    }
+    for (const auto& pid : EffectiveParents(doc_, *n)) {
+      CollectReachable(pid, stop_at_summary, out);
     }
   }
-  std::string active_root = target->id;
-  {
-    std::unordered_set<std::string> seen;
-    const org::OrgNode* cur = target;
+
+  std::string FindActiveRoot(const org::OrgNode& target) const {
+    std::string active_root = target.id;
+    std::unordered_set<std::string_view> seen;
+    const org::OrgNode* cur = &target;
     while (cur && !cur->parent_id.empty() && seen.insert(cur->id).second) {
-      const org::OrgNode* p = doc.Find(cur->parent_id);
-      if (!p) break;
+      const org::OrgNode* p = doc_.Find(cur->parent_id);
+      if (!p) {
+        break;
+      }
       active_root = p->id;
       cur = p;
     }
-  }
-  std::vector<std::string> system_node_ids;
-  std::unordered_set<std::string> sys_seen;
-  for (const auto& rid : doc.root_ids) {
-    if (rid == active_root) {
-      break;
-    }
-    const org::OrgNode* rn = doc.Find(rid);
-    if (rn && rn->kind == org::NodeKind::System && !IsExcluded(*rn) &&
-        sys_seen.insert(rid).second) {
-      system_node_ids.push_back(rid);
-    }
-  }
-  for (const auto& id : full_ancestor_dag) {
-    const org::OrgNode* n = doc.Find(id);
-    if (n && n->kind == org::NodeKind::System && !IsExcluded(*n) &&
-        sys_seen.insert(id).second) {
-      system_node_ids.push_back(id);
-    }
+    return active_root;
   }
 
-  // Collect :pin: nodes: root headings with :pin: apply file-wide, while nested
-  // headings with :pin: apply across the active root subtree. :noexport: wins.
-  auto is_folded_into_emitted_ancestor = [&](const org::OrgNode& raw_node) {
+  bool IsFoldedIntoEmittedAncestor(const org::OrgNode& raw_node) const {
     if (raw_node.kind != org::NodeKind::Raw || raw_node.parent_id.empty()) {
       return false;
     }
     std::string top_raw = raw_node.id;
-    std::unordered_set<std::string> seen;
+    std::unordered_set<std::string_view> seen;
     seen.insert(raw_node.id);
-    const org::OrgNode* cur = doc.Find(raw_node.parent_id);
+    const org::OrgNode* cur = doc_.Find(raw_node.parent_id);
     while (cur && cur->kind == org::NodeKind::Raw && !IsExcluded(*cur) &&
            seen.insert(cur->id).second) {
       top_raw = cur->id;
-      cur = cur->parent_id.empty() ? nullptr : doc.Find(cur->parent_id);
+      cur = cur->parent_id.empty() ? nullptr : doc_.Find(cur->parent_id);
     }
     if (!cur || IsExcluded(*cur)) {
       return false;
@@ -585,21 +539,22 @@ ContextResult BuildContext(const org::OrgDocument& doc,
                                      cur->kind == org::NodeKind::Assistant ||
                                      cur->kind == org::NodeKind::Merge ||
                                      cur->kind == org::NodeKind::System);
-    return emits_raw_children && target_dag.contains(cur->id) &&
-           org::IsPureRawSubtree(doc, top_raw);
-  };
+    if (!emits_raw_children || !target_dag_.contains(cur->id)) {
+      return false;
+    }
+    return cur->kind == org::NodeKind::Assistant ||
+           cur->kind == org::NodeKind::User ||
+           org::IsPureRawSubtree(doc_, top_raw);
+  }
 
-  std::vector<std::string> pinned_node_ids;
-  std::unordered_set<std::string> pinned_seen;
-  auto record_pinned_node = [&](const org::OrgNode& n) -> bool {
+  bool RecordPinnedNode(const org::OrgNode& n) {
     if (IsExcluded(n) || !org::HasTag(n, "pin")) {
       return false;
     }
     if (n.kind == org::NodeKind::System) {
-      sys_seen.insert(n.id);
-      if (std::find(system_node_ids.begin(), system_node_ids.end(), n.id) ==
-          system_node_ids.end()) {
-        system_node_ids.push_back(n.id);
+      sys_seen_.insert(n.id);
+      if (!std::ranges::contains(system_node_ids_, n.id)) {
+        system_node_ids_.push_back(n.id);
       }
       return true;
     }
@@ -608,161 +563,218 @@ ContextResult BuildContext(const org::OrgDocument& doc,
       return false;
     }
     if (n.kind == org::NodeKind::Assistant &&
-        n.status == org::NodeStatus::Running) {
+        (n.status == org::NodeStatus::Running ||
+         n.status == org::NodeStatus::Error)) {
       return false;
     }
-    if (n.kind != org::NodeKind::Raw && target_dag.contains(n.id)) {
+    if (n.kind != org::NodeKind::Raw && target_dag_.contains(n.id)) {
       return true;
     }
-    if (is_folded_into_emitted_ancestor(n)) {
+    if (IsFoldedIntoEmittedAncestor(n)) {
       return true;
     }
-    if (pinned_seen.insert(n.id).second) {
-      pinned_node_ids.push_back(n.id);
+    if (pinned_seen_.insert(n.id).second) {
+      pinned_node_ids_.push_back(n.id);
     }
     return true;
-  };
+  }
 
-  for (const auto& rid : doc.root_ids) {
-    if (rid == active_root) {
-      continue;
+  void WalkActivePins(std::string_view id, bool covered_by_pinned_raw) {
+    if (!pin_visit_.emplace(id).second) {
+      return;
     }
-    if (const org::OrgNode* rn = doc.Find(rid)) {
-      record_pinned_node(*rn);
+    const org::OrgNode* n = doc_.Find(id);
+    if (!n) {
+      return;
+    }
+    bool emits_raw = false;
+    if (!covered_by_pinned_raw && RecordPinnedNode(*n)) {
+      emits_raw = (n->kind == org::NodeKind::User ||
+                   n->kind == org::NodeKind::Assistant ||
+                   n->kind == org::NodeKind::Merge ||
+                   n->kind == org::NodeKind::System ||
+                   n->kind == org::NodeKind::Raw);
+    }
+    for (const auto& cid : n->children) {
+      const org::OrgNode* child = doc_.Find(cid);
+      const bool child_covered =
+          child && !IsExcluded(*child) && child->kind == org::NodeKind::Raw &&
+          (covered_by_pinned_raw ||
+           (emits_raw && (n->kind == org::NodeKind::Assistant ||
+                          org::IsPureRawSubtree(doc_, cid))));
+      WalkActivePins(cid, child_covered);
     }
   }
-  std::unordered_set<std::string> pin_visit;
-  std::function<void(const std::string&, bool)> walk_active_pins =
-      [&](const std::string& id, bool covered_by_pinned_raw) {
-        if (!pin_visit.insert(id).second) {
-          return;
-        }
-        const org::OrgNode* n = doc.Find(id);
-        if (!n) {
-          return;
-        }
-        bool emits_raw = false;
-        if (!covered_by_pinned_raw && record_pinned_node(*n)) {
-          emits_raw = (n->kind == org::NodeKind::User ||
-                       n->kind == org::NodeKind::Merge ||
-                       n->kind == org::NodeKind::System ||
-                       n->kind == org::NodeKind::Raw);
-        }
-        for (const auto& cid : n->children) {
-          const org::OrgNode* child = doc.Find(cid);
-          const bool child_covered =
-              child && !IsExcluded(*child) &&
-              child->kind == org::NodeKind::Raw &&
-              (covered_by_pinned_raw ||
-               (emits_raw && org::IsPureRawSubtree(doc, cid)));
-          walk_active_pins(cid, child_covered);
-        }
-      };
-  walk_active_pins(active_root, false);
-  sort_by_order(pinned_node_ids);
 
-  sort_by_order(system_node_ids);
-  for (const auto& sid : system_node_ids) {
-    if (const org::OrgNode* sn = doc.Find(sid)) {
-      std::string txt = RenderNodeWithRawChildren(doc, *sn);
-      if (!txt.empty()) {
-        system_parts.push_back(std::move(txt));
+  void CollectSystemAndPinned(const org::OrgNode& target) {
+    const std::string active_root = FindActiveRoot(target);
+    for (const auto& rid : doc_.root_ids) {
+      if (rid == active_root) {
+        break;
+      }
+      const org::OrgNode* rn = doc_.Find(rid);
+      if (rn && rn->kind == org::NodeKind::System && !IsExcluded(*rn) &&
+          sys_seen_.insert(rid).second) {
+        system_node_ids_.push_back(rid);
       }
     }
-  }
-  if (!extra_system_prompt.empty()) {
-    system_parts.emplace_back(extra_system_prompt);
-  }
-  if (include_org_tools_hint) {
-    system_parts.push_back(
-        "Session graph note: you are replying to node id \"" + target->id +
-        "\". You receive the current linear thread and enclosing ancestor "
-        "headings; side branches, other root topics, and inline [[id:...]] "
-        "references are omitted by default (unless tagged :pin:). Call "
-        "org_outline, org_read_node, or org_get_branch when you need context "
-        "from other nodes in this .org session; read_file, write_file, "
-        "edit_file, list_dir, grep, and run_command operate inside the "
-        "workspace directory.");
-  }
-  for (size_t i = 0; i < system_parts.size(); ++i) {
-    if (i > 0) {
-      result.system_prompt += "\n\n";
+    for (const auto& id : full_ancestor_dag_) {
+      const org::OrgNode* n = doc_.Find(id);
+      if (n && n->kind == org::NodeKind::System && !IsExcluded(*n) &&
+          sys_seen_.insert(id).second) {
+        system_node_ids_.push_back(id);
+      }
     }
-    result.system_prompt += system_parts[i];
+
+    // Collect :pin: nodes: root headings with :pin: apply file-wide, while
+    // nested headings with :pin: apply across the active root subtree.
+    for (const auto& rid : doc_.root_ids) {
+      if (rid == active_root) {
+        continue;
+      }
+      if (const org::OrgNode* rn = doc_.Find(rid)) {
+        RecordPinnedNode(*rn);
+      }
+    }
+    WalkActivePins(active_root, false);
+    SortByOrder(pinned_node_ids_);
+    SortByOrder(system_node_ids_);
   }
 
-  std::unordered_set<std::string> emitted;
-  std::unordered_set<std::string> visiting;
+  void AssembleSystemPrompt(const org::OrgNode& target) {
+    std::vector<std::string> system_parts;
+    for (const auto& [k, v] : doc_.file_keywords) {
+      if (util::EqualsIgnoreCaseAscii(k, "SYSTEM") && !v.empty()) {
+        system_parts.push_back(v);
+      }
+    }
+    for (const auto& sid : system_node_ids_) {
+      if (const org::OrgNode* sn = doc_.Find(sid)) {
+        std::string txt = RenderNodeWithRawChildren(doc_, *sn);
+        if (!txt.empty()) {
+          system_parts.push_back(std::move(txt));
+        }
+      }
+    }
+    if (!extra_system_prompt_.empty()) {
+      system_parts.emplace_back(extra_system_prompt_);
+    }
+    if (include_org_tools_hint_) {
+      system_parts.push_back(
+          "Session graph note: you are replying to node id \"" + target.id +
+          "\". You receive the current linear thread and enclosing ancestor "
+          "headings; side branches, other root topics, and inline [[id:...]] "
+          "references are omitted by default (unless tagged :pin:). Call "
+          "org_outline, org_read_node, or org_get_branch when you need context "
+          "from other nodes in this .org session; read_file, write_file, "
+          "edit_file, list_dir, grep, and run_command operate inside the "
+          "workspace directory; use read_secret (never run_command) whenever "
+          "you need to read passwords, API keys, or tokens (e.g. via pass) so "
+          "secret values are masked as ***** in the .org log.");
+    }
+    for (size_t i = 0; i < system_parts.size(); ++i) {
+      if (i > 0) {
+        result_.system_prompt += "\n\n";
+      }
+      result_.system_prompt += system_parts[i];
+    }
+  }
 
-  auto emit_single_node = [&](const org::OrgNode& node) {
-    if (!emitted.insert(node.id).second || IsExcluded(node)) {
+  void EmitPinnedContext() {
+    if (pinned_node_ids_.empty()) {
+      return;
+    }
+    std::string pin_block;
+    std::vector<ImageAttachment> pin_images;
+    for (const auto& pid : pinned_node_ids_) {
+      const org::OrgNode* pn = doc_.Find(pid);
+      if (!pn || IsExcluded(*pn)) {
+        continue;
+      }
+      std::string text;
+      if (pn->kind == org::NodeKind::Assistant) {
+        text = RenderAssistantBodyWithRawChildren(doc_, *pn);
+        if (text.empty()) {
+          text = pn->title;
+        }
+      } else {
+        text = RenderNodeWithRawChildren(doc_, *pn);
+      }
+      if (pn->kind != org::NodeKind::Assistant) {
+        ExtractImageAttachments(text, session_dir_, fallback_dir_, pin_images);
+      }
+      if (text.empty()) {
+        continue;
+      }
+      if (!pin_block.empty()) {
+        pin_block += "\n\n";
+      }
+      const std::string_view role = (pn->kind == org::NodeKind::Raw)
+                                        ? "NOTE"
+                                        : org::NodeKindLabel(pn->kind);
+      pin_block += "<pinned id=\"" + EscapeAttr(pn->id) + "\" role=\"" +
+                   std::string(role) + "\" title=\"" + EscapeAttr(pn->title) +
+                   "\">\n" + text + "\n</pinned>";
+    }
+    if (!pin_block.empty() || !pin_images.empty()) {
+      Message pm;
+      pm.role = Role::User;
+      pm.text = "<pinned_context>\n" + pin_block + "\n</pinned_context>";
+      pm.images = std::move(pin_images);
+      PushMessage(result_.messages, std::move(pm));
+    }
+  }
+
+  void EmitSingleNode(const org::OrgNode& node) {
+    if (!emitted_.insert(node.id).second || IsExcluded(node)) {
       return;
     }
     if (node.kind == org::NodeKind::User || node.kind == org::NodeKind::Merge) {
       Message m;
       m.role = Role::User;
-      m.text = RenderNodeWithRawChildren(doc, node);
-      ExtractImageAttachments(m.text, session_dir, fallback_dir, m.images);
+      m.text = RenderNodeWithRawChildren(doc_, node);
+      ExtractImageAttachments(m.text, session_dir_, fallback_dir_, m.images);
       if (!m.text.empty() || !m.images.empty()) {
-        PushMessage(result.messages, std::move(m));
+        PushMessage(result_.messages, std::move(m));
       }
     } else if (node.kind == org::NodeKind::Assistant) {
-      AppendAssistantMessages(doc, node, result.messages);
+      AppendAssistantMessages(doc_, node, result_.messages);
     } else if (node.kind == org::NodeKind::Summary) {
-      const std::string body = RenderNodeWithRawChildren(doc, node);
+      if (!IsActiveSummaryBarrier(node)) {
+        return;
+      }
+      const std::string body = RenderNodeWithRawChildren(doc_, node);
       if (!body.empty()) {
         Message sm;
         sm.role = Role::User;
         sm.text = "<conversation_summary>\n" + body + "\n</conversation_summary>";
-        PushMessage(result.messages, std::move(sm));
+        PushMessage(result_.messages, std::move(sm));
         Message ack;
         ack.role = Role::Assistant;
         ack.text = "Understood. Continuing from this summary.";
-        PushMessage(result.messages, std::move(ack));
+        PushMessage(result_.messages, std::move(ack));
       }
     }
-  };
+  }
 
-  auto resolve_merge_leaf = [&](const org::OrgNode& merge_node) -> bool {
+  bool ResolveMergeLeaf(const org::OrgNode& merge_node) const {
     if (const auto mm = org::GetProperty(merge_node, "MERGE_MODE")) {
-      if (org::EqualsIgnoreCaseAscii(*mm, "leaf")) return true;
-      if (org::EqualsIgnoreCaseAscii(*mm, "branch")) return false;
+      if (util::EqualsIgnoreCaseAscii(*mm, "leaf")) return true;
+      if (util::EqualsIgnoreCaseAscii(*mm, "branch")) return false;
     }
-    return merge_leaf_only;
-  };
+    return merge_leaf_only_;
+  }
 
-  std::function<void(const std::string&)> emit_dag = [&](const std::string& id) {
-    if (emitted.contains(id) || !visiting.insert(id).second) {
-      return;
-    }
-    const org::OrgNode* node = doc.Find(id);
-    if (!node) {
-      visiting.erase(id);
-      return;
-    }
-    if (node->kind == org::NodeKind::Summary && !IsExcluded(*node)) {
-      emit_single_node(*node);
-      visiting.erase(id);
-      return;
-    }
-    const auto parents = EffectiveParents(doc, *node);
-    if (parents.size() <= 1) {
-      if (!parents.empty()) {
-        emit_dag(parents.front());
-      }
-      emit_single_node(*node);
-      visiting.erase(id);
-      return;
-    }
-
-    // Multi-parent MERGE node: emit shared ancestors (reachable from >= 2
-    // parents) once first in document order for clean prefix deduplication.
+  void EmitMergeBranches(const org::OrgNode& merge_node,
+                         const std::vector<std::string>& parents) {
+    // Emit shared ancestors (reachable from >= 2 parents) once first in
+    // document order for clean prefix deduplication.
     std::vector<std::unordered_set<std::string>> branch_sets(parents.size());
     std::unordered_map<std::string, size_t> reach_count;
     for (size_t i = 0; i < parents.size(); ++i) {
-      collect_reachable(parents[i], branch_sets[i]);
+      CollectReachable(parents[i], /*stop_at_summary=*/true, branch_sets[i]);
       for (const auto& aid : branch_sets[i]) {
-        if (!emitted.contains(aid)) {
+        if (!emitted_.contains(aid)) {
           reach_count[aid] += 1;
         }
       }
@@ -773,53 +785,53 @@ ContextResult BuildContext(const org::OrgDocument& doc,
         shared.push_back(aid);
       }
     }
-    sort_by_order(shared);
+    SortByOrder(shared);
     for (const auto& sid : shared) {
-      if (const org::OrgNode* sn = doc.Find(sid)) {
-        if (EffectiveParents(doc, *sn).size() > 1) {
-          emit_dag(sid);
+      if (const org::OrgNode* sn = doc_.Find(sid)) {
+        if (EffectiveParents(doc_, *sn).size() > 1) {
+          EmitDag(sid);
         } else {
-          emit_single_node(*sn);
+          EmitSingleNode(*sn);
         }
       }
     }
 
-    const bool leaf_only = resolve_merge_leaf(*node);
+    const bool leaf_only = ResolveMergeLeaf(merge_node);
     std::string branches_text;
     std::vector<ImageAttachment> branch_images;
     for (size_t i = 0; i < parents.size(); ++i) {
-      const org::OrgNode* pnode = doc.Find(parents[i]);
+      const org::OrgNode* pnode = doc_.Find(parents[i]);
       if (!pnode) {
         continue;
       }
       std::string body_acc;
       if (leaf_only) {
         if (!IsExcluded(*pnode)) {
-          body_acc = FormatBranchNodeSnippet(doc, *pnode);
+          body_acc = FormatBranchNodeSnippet(doc_, *pnode);
           if (pnode->kind == org::NodeKind::User ||
               pnode->kind == org::NodeKind::Merge) {
-            ExtractImageAttachments(body_acc, session_dir, fallback_dir,
+            ExtractImageAttachments(body_acc, session_dir_, fallback_dir_,
                                     branch_images);
           }
         }
         for (const auto& aid : branch_sets[i]) {
-          emitted.insert(aid);
+          emitted_.insert(aid);
         }
       } else {
         std::vector<std::string> tail;
         for (const auto& aid : branch_sets[i]) {
-          if (!emitted.contains(aid)) {
+          if (!emitted_.contains(aid)) {
             tail.push_back(aid);
           }
         }
-        sort_by_order(tail);
+        SortByOrder(tail);
         for (const auto& tid : tail) {
-          emitted.insert(tid);
-          const org::OrgNode* tn = doc.Find(tid);
+          emitted_.insert(tid);
+          const org::OrgNode* tn = doc_.Find(tid);
           if (!tn || IsExcluded(*tn)) {
             continue;
           }
-          const std::string piece = FormatBranchNodeSnippet(doc, *tn);
+          const std::string piece = FormatBranchNodeSnippet(doc_, *tn);
           if (!piece.empty()) {
             if (!body_acc.empty()) {
               body_acc += "\n\n";
@@ -827,7 +839,7 @@ ContextResult BuildContext(const org::OrgDocument& doc,
             body_acc += piece;
             if (tn->kind == org::NodeKind::User ||
                 tn->kind == org::NodeKind::Merge) {
-              ExtractImageAttachments(piece, session_dir, fallback_dir,
+              ExtractImageAttachments(piece, session_dir_, fallback_dir_,
                                       branch_images);
             }
           }
@@ -848,56 +860,73 @@ ContextResult BuildContext(const org::OrgDocument& doc,
       bm.role = Role::User;
       bm.text = std::move(branches_text);
       bm.images = std::move(branch_images);
-      PushMessage(result.messages, std::move(bm));
-    }
-    emit_single_node(*node);
-    visiting.erase(id);
-  };
-
-  if (!pinned_node_ids.empty()) {
-    std::string pin_block;
-    std::vector<ImageAttachment> pin_images;
-    for (const auto& pid : pinned_node_ids) {
-      const org::OrgNode* pn = doc.Find(pid);
-      if (!pn || IsExcluded(*pn)) {
-        continue;
-      }
-      std::string text;
-      if (pn->kind == org::NodeKind::Assistant) {
-        text = RenderAssistantBodyWithRawChildren(doc, *pn);
-        if (text.empty()) {
-          text = pn->title;
-        }
-      } else {
-        text = RenderNodeWithRawChildren(doc, *pn);
-      }
-      if (pn->kind != org::NodeKind::Assistant) {
-        ExtractImageAttachments(text, session_dir, fallback_dir, pin_images);
-      }
-      if (text.empty()) {
-        continue;
-      }
-      if (!pin_block.empty()) {
-        pin_block += "\n\n";
-      }
-      const std::string_view role = (pn->kind == org::NodeKind::Raw)
-                                        ? "NOTE"
-                                        : org::NodeKindLabel(pn->kind);
-      pin_block += "<pinned id=\"" + EscapeAttr(pn->id) + "\" role=\"" +
-                   std::string(role) + "\" title=\"" + EscapeAttr(pn->title) +
-                   "\">\n" + text + "\n</pinned>";
-    }
-    if (!pin_block.empty() || !pin_images.empty()) {
-      Message pm;
-      pm.role = Role::User;
-      pm.text = "<pinned_context>\n" + pin_block + "\n</pinned_context>";
-      pm.images = std::move(pin_images);
-      PushMessage(result.messages, std::move(pm));
+      PushMessage(result_.messages, std::move(bm));
     }
   }
 
-  emit_dag(target->id);
-  return result;
+  void EmitDag(std::string_view id) {
+    const std::string key(id);
+    if (emitted_.contains(key) || !visiting_.insert(key).second) {
+      return;
+    }
+    const org::OrgNode* node = doc_.Find(id);
+    if (!node) {
+      visiting_.erase(key);
+      return;
+    }
+    if (IsActiveSummaryBarrier(*node)) {
+      EmitSingleNode(*node);
+      visiting_.erase(key);
+      return;
+    }
+    const auto parents = EffectiveParents(doc_, *node);
+    if (parents.size() <= 1) {
+      if (!parents.empty()) {
+        EmitDag(parents.front());
+      }
+    } else {
+      EmitMergeBranches(*node, parents);
+    }
+    EmitSingleNode(*node);
+    visiting_.erase(key);
+  }
+
+  const org::OrgDocument& doc_;
+  const std::filesystem::path& session_dir_;
+  const std::filesystem::path& fallback_dir_;
+  bool merge_leaf_only_ = false;
+  bool include_org_tools_hint_ = false;
+  std::string_view extra_system_prompt_;
+
+  ContextResult result_;
+  std::unordered_map<std::string, size_t> doc_order_;
+  std::unordered_set<std::string> full_ancestor_dag_;
+  std::unordered_set<std::string> target_dag_;
+  std::vector<std::string> system_node_ids_;
+  std::unordered_set<std::string> sys_seen_;
+  std::vector<std::string> pinned_node_ids_;
+  std::unordered_set<std::string> pinned_seen_;
+  std::unordered_set<std::string> pin_visit_;
+  std::unordered_set<std::string> emitted_;
+  std::unordered_set<std::string> visiting_;
+};
+
+}  // namespace
+
+ContextResult BuildContext(const org::OrgDocument& doc,
+                           std::string_view target_node_id,
+                           const std::filesystem::path& session_dir,
+                           const std::filesystem::path& fallback_dir,
+                           bool merge_leaf_only,
+                           bool include_org_tools_hint,
+                           std::string_view extra_system_prompt) {
+  const org::OrgNode* target = doc.Find(target_node_id);
+  if (!target) {
+    return {};
+  }
+  ContextBuilder builder(doc, session_dir, fallback_dir, merge_leaf_only,
+                         include_org_tools_hint, extra_system_prompt);
+  return builder.Run(*target);
 }
 
 BranchContextMetrics ComputeBranchContextMetrics(
@@ -1015,7 +1044,7 @@ ContextResult BuildCompactionRequest(const ContextResult& conversation_ctx,
       }
     } else if (msg.role == Role::Tool) {
       transcript += "[TOOL " + msg.tool_name + "]\n" +
-                    msg.text.substr(0, std::min<size_t>(msg.text.size(), 1200));
+                    util::TruncateUtf8Prefix(msg.text, 1200);
     }
   }
 

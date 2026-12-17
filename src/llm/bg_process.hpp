@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -51,9 +52,16 @@ class BgProcessManager {
     std::atomic<bool> running{false};
     std::atomic<int> exit_code{0};
     mutable std::mutex mu;
+    std::condition_variable exit_cv;
+    bool reaped = false;
+    std::mutex sig_mu;
+    std::mutex join_mu;
     std::string ring_buf;
     std::thread reader;
   };
+
+  static void TerminateEntry(Entry& entry);
+  static void JoinEntry(Entry& entry);
 
   mutable std::mutex mu_;
   uint64_t next_id_ = 1;

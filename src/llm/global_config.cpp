@@ -3,6 +3,7 @@
 #include "org/document.hpp"
 #include "org/parser.hpp"
 #include "util/log.hpp"
+#include "util/text.hpp"
 
 #include <cstdlib>
 #include <fstream>
@@ -12,24 +13,12 @@ namespace orgness::llm {
 
 namespace {
 
-std::string_view TrimWs(std::string_view sv) {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                         sv.front() == '\r' || sv.front() == '\n')) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                         sv.back() == '\r' || sv.back() == '\n')) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
-
 std::optional<std::string_view> LookupKv(
     const std::vector<std::pair<std::string, std::string>>& kvs,
     std::string_view key) {
   for (auto it = kvs.rbegin(); it != kvs.rend(); ++it) {
-    if (org::EqualsIgnoreCaseAscii(it->first, key)) {
-      const std::string_view trimmed = TrimWs(it->second);
+    if (util::EqualsIgnoreCaseAscii(it->first, key)) {
+      const std::string_view trimmed = util::TrimAllWs(it->second);
       if (!trimmed.empty()) {
         return trimmed;
       }
@@ -44,7 +33,7 @@ void CollectBodyLines(std::string_view body, std::vector<std::string>& out) {
   while (pos < body.size()) {
     const size_t nl = body.find('\n', pos);
     const size_t end = (nl == std::string_view::npos) ? body.size() : nl;
-    const std::string_view line = TrimWs(body.substr(pos, end - pos));
+    const std::string_view line = util::TrimAllWs(body.substr(pos, end - pos));
     if (!line.empty() && !line.starts_with('#')) {
       out.emplace_back(line);
     }
@@ -63,7 +52,7 @@ void CollectChildEntries(const org::OrgDocument& doc,
     if (!child || org::HasTag(*child, "noexport")) {
       continue;
     }
-    const std::string_view name = TrimWs(child->title);
+    const std::string_view name = util::TrimAllWs(child->title);
     if (name.empty()) {
       continue;
     }
@@ -92,12 +81,12 @@ std::optional<std::string_view> GlobalConfig::GetWebSearchProp(
 }
 
 const ConfigEntry* GlobalConfig::FindProfile(std::string_view name) const {
-  const std::string_view target = TrimWs(name);
+  const std::string_view target = util::TrimAllWs(name);
   if (target.empty()) {
     return nullptr;
   }
   for (const auto& p : profiles) {
-    if (org::EqualsIgnoreCaseAscii(p.name, target)) {
+    if (util::EqualsIgnoreCaseAscii(p.name, target)) {
       return &p;
     }
   }
@@ -129,10 +118,10 @@ GlobalConfig ParseGlobalConfig(std::string_view org_source,
     if (!root || org::HasTag(*root, "noexport")) {
       continue;
     }
-    const std::string_view title = TrimWs(root->title);
-    if (org::EqualsIgnoreCaseAscii(title, "Profiles")) {
+    const std::string_view title = util::TrimAllWs(root->title);
+    if (util::EqualsIgnoreCaseAscii(title, "Profiles")) {
       CollectChildEntries(doc, *root, cfg.profiles);
-    } else if (org::EqualsIgnoreCaseAscii(title, "Permissions")) {
+    } else if (util::EqualsIgnoreCaseAscii(title, "Permissions")) {
       CollectBodyLines(root->body, cfg.permission_lines);
       for (const auto& cid : root->children) {
         if (const org::OrgNode* child = doc.Find(cid);
@@ -140,11 +129,11 @@ GlobalConfig ParseGlobalConfig(std::string_view org_source,
           CollectBodyLines(child->body, cfg.permission_lines);
         }
       }
-    } else if (org::EqualsIgnoreCaseAscii(title, "WebSearch")) {
+    } else if (util::EqualsIgnoreCaseAscii(title, "WebSearch")) {
       cfg.web_search_props = root->properties;
-    } else if (org::EqualsIgnoreCaseAscii(title, "Hooks")) {
+    } else if (util::EqualsIgnoreCaseAscii(title, "Hooks")) {
       CollectChildEntries(doc, *root, cfg.hooks);
-    } else if (org::EqualsIgnoreCaseAscii(title, "MCP")) {
+    } else if (util::EqualsIgnoreCaseAscii(title, "MCP")) {
       CollectChildEntries(doc, *root, cfg.mcp_servers);
     }
   }

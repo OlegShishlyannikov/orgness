@@ -1,15 +1,38 @@
 #pragma once
 
+#include "org/escape.hpp"
+#include "org/dialogue.hpp"
+#include <concepts>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace orgness::org {
+
+struct TransparentStringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+  size_t operator()(const std::string& s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+  size_t operator()(const char* s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+};
+
+using NodeMap = std::unordered_map<std::string,
+                                   struct OrgNode,
+                                   TransparentStringHash,
+                                   std::equal_to<>>;
 
 enum class NodeKind {
   System,
@@ -42,6 +65,8 @@ struct OrgNode {
   std::string thinking;
   std::string body;
   std::string tool_args_json;
+  std::string tool_result_lang;
+  bool tool_result_truncated = false;
   bool collapsed = false;
   NodeStatus status = NodeStatus::None;
   std::string parent_id;
@@ -52,21 +77,69 @@ struct OrgNode {
 
 struct OrgDocument {
   std::string raw_source;
+  // Optional read-only :ORGNESS_UNDO_TREE: preamble drawer extracted on load
+  // (kept out of raw_source so DocHistory, OrgViewModel, and LLM context never
+  // recurse on or expose the compressed history blob).
+  std::string embedded_undo_tree_blob;
+  std::string raw_disk_source;
   std::vector<std::string> preamble_lines;
   std::vector<std::pair<std::string, std::string>> file_keywords;
   std::vector<std::string> root_ids;
-  std::unordered_map<std::string, OrgNode> nodes;
+  NodeMap nodes;
 
-  const OrgNode* Find(std::string_view id) const;
-  OrgNode* Find(std::string_view id);
+  // C++23 deducing-this + transparent string lookup (lvalue-only so temporaries cannot dangle).
+  template <typename Self>
+  [[nodiscard]] auto* Find(this Self& self, std::string_view id) noexcept {
+    auto it = self.nodes.find(id);
+    return it == self.nodes.end() ? nullptr : &it->second;
+  }
 
   std::optional<std::string_view> GetFileKeyword(std::string_view key) const;
   std::string_view NodeRawSlice(const OrgNode& node) const;
   bool HasAnyMergeEdges() const;
 };
 
-bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b);
-std::string ToUpperAscii(std::string_view text);
+// Cycle-safe document-order pre-order traversal using a C++23 recursive lambda.
+// Visitor receives `const OrgNode&`; if it returns `bool`, returning false
+// stops traversal early.
+template <typename Fn>
+void TraversePreOrder(const OrgDocument& doc, Fn&& visitor) {
+  std::unordered_set<std::string_view> visited;
+  visited.reserve(doc.nodes.size());
+  bool keep_going = true;
+
+  auto dfs = [&](this auto&& self, std::string_view id) -> void {
+    if (!keep_going) {
+      return;
+    }
+    const OrgNode* node = doc.Find(id);
+    if (!node || !visited.insert(node->id).second) {
+      return;
+    }
+    if constexpr (std::convertible_to<
+                      std::invoke_result_t<Fn&, const OrgNode&>, bool>) {
+      if (!visitor(*node)) {
+        keep_going = false;
+        return;
+      }
+    } else {
+      visitor(*node);
+    }
+    for (const auto& cid : node->children) {
+      if (!keep_going) {
+        return;
+      }
+      self(cid);
+    }
+  };
+
+  for (const auto& rid : doc.root_ids) {
+    if (!keep_going) {
+      break;
+    }
+    dfs(rid);
+  }
+}
 
 std::string_view NodeKindLabel(NodeKind kind);
 bool IsNodeEditable(NodeKind kind);
@@ -92,14 +165,14 @@ struct ToolNodeRecord {
 std::optional<std::string_view> GetProperty(const OrgNode& node,
                                             std::string_view key);
 bool HasTag(const OrgNode& node, std::string_view tag);
-std::vector<std::string> GetMergeParents(const OrgNode& node);
-bool IsDialogueNode(const OrgNode& node);
-bool StartsNewThread(const OrgNode& node);
-bool HasDialogueChild(const OrgDocument& doc, std::string_view parent_id);
-bool HasFollowingDialogueSibling(const OrgDocument& doc, std::string_view id);
-std::string ContextParentId(const OrgDocument& doc, std::string_view id);
-std::string FindHeadingByLinkTarget(const OrgDocument& doc,
-                                    std::string_view heading_query);
+
+struct TodoKeywordConfig {
+  std::vector<std::string> active;
+  std::vector<std::string> done;
+  std::vector<std::string> sequence;  // active + done in declared order.
+};
+
+TodoKeywordConfig ParseTodoConfig(const OrgDocument& doc);
 
 std::string GenerateNodeId(const OrgDocument& doc);
 void RebuildRawSource(OrgDocument& doc);
@@ -150,6 +223,10 @@ bool UpdateAssistantNodeInPlace(
     size_t& out_old_slice_len,
     std::string& out_formatted,
     std::ptrdiff_t& out_delta);
+// Parses any deeper Org subheadings embedded in `id`'s raw slice into real
+// child OrgNodes (inserted before existing children such as tool groups) so
+// live-streamed LLM replies match ParseOrg() structure without reopening disk.
+bool MaterializeNodeSubheadings(OrgDocument& doc, std::string_view id);
 std::string AddStepNode(OrgDocument& doc,
                         std::string_view assistant_id,
                         int step_number,
@@ -163,6 +240,13 @@ std::string AddToolNode(OrgDocument& doc,
                         std::string_view assistant_id,
                         int step_number,
                         const ToolNodeRecord& rec);
+bool AppendToolNodesBatch(
+    OrgDocument& doc,
+    std::string_view assistant_id,
+    const std::vector<std::pair<int, ToolNodeRecord>>& items,
+    std::string* group_id_out = nullptr,
+    bool* created_group_out = nullptr,
+    std::vector<std::string>* added_tool_ids_out = nullptr);
 bool ParseToolNodeBlocks(const OrgNode& node, ToolNodeRecord& out);
 bool MoveSubtree(OrgDocument& doc, std::string_view id, int direction);
 bool PromoteSubtree(OrgDocument& doc, std::string_view id);
@@ -175,11 +259,6 @@ std::string EditableRegionRoot(const OrgDocument& doc,
 size_t LeadingEditableRawChildCount(const OrgDocument& doc,
                                     std::string_view root_id);
 size_t SubtreeNodeCount(const OrgDocument& doc, std::string_view id);
-size_t NodeHeaderEndOffset(std::string_view node_raw_slice);
-std::string EscapeOrgBodyHeadings(
-    std::string_view raw_body,
-    int max_escape_level = std::numeric_limits<int>::max());
-std::string NestOrgBodyHeadings(std::string_view raw_body, int parent_level);
 std::string GetDocumentPreamble(const OrgDocument& doc);
 void SetDocumentPreamble(OrgDocument& doc, std::string_view new_preamble);
 bool UpsertFileKeyword(OrgDocument& doc,

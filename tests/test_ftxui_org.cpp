@@ -5,6 +5,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "test_temp_dir.hpp"
+
 #include "ftxui-kitty/dom/node.hpp"
 #include "ftxui-kitty/screen/screen.hpp"
 #include "ftxui-kitty/screen/string.hpp"
@@ -14,7 +16,7 @@
 #include "ftxui-org/syntax.hpp"
 #include "org/doc_history.hpp"
 #include "org/parser.hpp"
-#include "ui/tree_state.hpp"
+#include "org/dialogue.hpp"
 
 using namespace ftxui_org;
 
@@ -145,9 +147,9 @@ TEST_CASE("OrgViewModel folds locally, activates checkbox/link, and copies block
   CHECK(view.IsLineFolded(15));
   CHECK(view.CursorSourceLine() == 15);
 
-  // Link hit-test by visual column (offset by org-indent prefix) and activation.
+  // Link hit-test by visual column (offset by compact org-indent prefix) and activation.
   const int indent = rows[static_cast<size_t>(link_vrow)].indent_cols;
-  CHECK(indent == 8);
+  CHECK(indent == 2);
   CHECK_FALSE(view.LinkAtVisualPos(link_vrow, 0, 80).has_value());
   const auto hit = view.LinkAtVisualPos(link_vrow, indent + 6, 80);
   REQUIRE(hit.has_value());
@@ -189,26 +191,53 @@ TEST_CASE("OrgViewModel wraps long Cyrillic, tabs, and unspaced tokens cleanly",
   CHECK(url_hit->kind == LinkKind::Url);
 }
 
-TEST_CASE("OrgDocument::NodeRawSlice and TreeState::RevealAndSelect work on demo.org",
+TEST_CASE("OrgDocument::NodeRawSlice works on merge fixture and optional demo.org",
           "[org][ftxui-org]") {
-  const std::filesystem::path demo =
-      std::filesystem::path(ORGNESS_SOURCE_DIR) / "examples" / "demo.org";
-  auto parsed = orgness::org::ParseOrgFile(demo);
-  REQUIRE(parsed.document.has_value());
-  auto& doc = *parsed.document;
-
-  const auto* n05 = doc.Find("n-05");
+  const auto fixture = orgness::org::ParseOrg(
+      "* USER Root\n"
+      ":PROPERTIES:\n"
+      ":ID: n-01\n"
+      ":END:\n"
+      "** ASSISTANT Reply\n"
+      ":PROPERTIES:\n"
+      ":ID: n-02\n"
+      ":END:\n"
+      "*** TOOL grep\n"
+      ":PROPERTIES:\n"
+      ":ID: n-03\n"
+      ":END:\n"
+      "*** USER Branch A\n"
+      ":PROPERTIES:\n"
+      ":ID: n-04a\n"
+      ":END:\n"
+      "* MERGE Synthesis\n"
+      ":PROPERTIES:\n"
+      ":ID: n-05\n"
+      ":MERGE_FROM: n-04a n-02\n"
+      ":END:\n"
+      "Merged [[id:n-04a]]\n"
+      "** ASSISTANT Merged\n"
+      ":PROPERTIES:\n"
+      ":ID: n-07\n"
+      ":END:\n");
+  const auto* n05 = fixture.Find("n-05");
   REQUIRE(n05 != nullptr);
-  const std::string_view slice = doc.NodeRawSlice(*n05);
+  const std::string_view slice = fixture.NodeRawSlice(*n05);
   CHECK(slice.starts_with("* MERGE "));
   CHECK(slice.find("[[id:n-04a]]") != std::string_view::npos);
   CHECK(slice.find("** ASSISTANT") == std::string_view::npos);
+  CHECK(fixture.Find("n-02")->collapsed);
 
-  orgness::ui::TreeState tree(doc);
-  CHECK(doc.Find("n-02")->collapsed);
-  CHECK(tree.RevealAndSelect("n-04a"));
-  CHECK_FALSE(doc.Find("n-02")->collapsed);
-  CHECK(tree.SelectedId() == "n-04a");
+  const std::filesystem::path demo =
+      std::filesystem::path(ORGNESS_SOURCE_DIR) / "examples" / "demo.org";
+  if (std::filesystem::exists(demo)) {
+    auto parsed = orgness::org::ParseOrgFile(demo);
+    REQUIRE(parsed.document.has_value());
+    if (const auto* demo_n05 = parsed.document->Find("n-05")) {
+      const std::string_view demo_slice = parsed.document->NodeRawSlice(*demo_n05);
+      CHECK(demo_slice.starts_with("* MERGE "));
+    }
+  }
 }
 
 TEST_CASE("OrgViewModel SetChildSectionsFolded keeps root open and collapses children",
@@ -288,10 +317,8 @@ TEST_CASE("OrgDocument child, sibling, merge, rename, tag, and atomic save",
   CHECK(GetMergeParents(*reparsed.Find(m1)).size() == 2);
 
   // Atomic save & external modification conflict check.
-  const auto tmp_dir = std::filesystem::temp_directory_path() / "orgness_test_save";
-  std::filesystem::create_directories(tmp_dir);
-  const auto target = tmp_dir / "session.org";
-  std::filesystem::remove(target);
+  orgness::test::ScopedTempDir tmp_dir("ftxui_org_save");
+  const auto target = tmp_dir.path / "session.org";
 
   const auto r1 = SaveOrgAtomic(target, doc.raw_source, "");
   CHECK(r1.status == SaveStatus::Ok);
@@ -301,7 +328,6 @@ TEST_CASE("OrgDocument child, sibling, merge, rename, tag, and atomic save",
 
   const auto forced = SaveOrgAtomic(target, "new text\n", "stale snapshot", true);
   CHECK(forced.status == SaveStatus::Ok);
-  std::filesystem::remove_all(tmp_dir);
 }
 
 TEST_CASE("Tree-sitter highlights all installed system src block languages",
@@ -898,8 +924,10 @@ TEST_CASE("OrgDocument MoveSubtree, PromoteSubtree, and DemoteSubtree preserve t
   // Move sibling B (with child B1) down past C, then back up.
   REQUIRE(MoveSubtree(doc, "b", 1));
   CHECK(doc.Find("a")->children == std::vector<std::string>{"c", "b"});
-  CHECK(ParseOrg(doc.raw_source).Find("a")->children ==
-        std::vector<std::string>{"c", "b"});
+  {
+    const OrgDocument after_move = ParseOrg(doc.raw_source);
+    CHECK(after_move.Find("a")->children == std::vector<std::string>{"c", "b"});
+  }
   REQUIRE(MoveSubtree(doc, "b", -1));
   CHECK(doc.Find("a")->children == std::vector<std::string>{"b", "c"});
 
@@ -923,9 +951,12 @@ TEST_CASE("OrgDocument MoveSubtree, PromoteSubtree, and DemoteSubtree preserve t
   CHECK(doc.Find("a")->children == std::vector<std::string>{"c", "b"});
   CHECK(doc.Find("b")->level == 2);
   CHECK(doc.Find("b1")->level == 3);
-  CHECK(ParseOrg(doc.raw_source).Find("a")->children ==
-        std::vector<std::string>{"c", "b"});
-  CHECK(ParseOrg(doc.raw_source).Find("b1")->body == "body b1");
+  {
+    const OrgDocument after_demote = ParseOrg(doc.raw_source);
+    CHECK(after_demote.Find("a")->children ==
+          std::vector<std::string>{"c", "b"});
+    CHECK(after_demote.Find("b1")->body == "body b1");
+  }
 
   // Skipped-level child promoted once remains under its parent with level - 1.
   OrgDocument skipped = ParseOrg(
@@ -1379,55 +1410,63 @@ TEST_CASE("OrgSyntax splits CodeBlockSpan language from Babel header arguments",
   CHECK(syntax.Snapshot().blocks[0].header_args == ":file plot.png :timeout 10");
 }
 
-TEST_CASE("DocHistory manages undo/redo stack, redo invalidation, and byte/count caps",
+TEST_CASE("DocHistory manages branching undo/redo tree and capacity caps",
           "[org][history]") {
   using namespace orgness::org;
-  auto make = [](std::string raw, std::string cid, int scroll) {
-    DocSnapshot s;
-    s.doc = ParseOrg(raw);
-    s.cursor_node_id = std::move(cid);
-    s.scroll_y = scroll;
-    return s;
+  auto view = [](std::string cid, int scroll) {
+    ViewCursorState v;
+    v.cursor_node_id = std::move(cid);
+    v.scroll_y = scroll;
+    return v;
   };
 
-  DocHistory h(/*max_entries=*/3, /*max_bytes=*/64);
+  DocHistory h(/*max_nodes=*/4, /*max_bytes=*/4096);
+  h.Reset("* v1\n", view("n1", 1), /*saved_to_disk=*/false);
   CHECK_FALSE(h.CanUndo());
   CHECK_FALSE(h.CanRedo());
-  CHECK_FALSE(h.Undo(make("* A\n", "a", 0)).has_value());
+  CHECK_FALSE(h.Undo(view("n1", 1)).has_value());
 
-  h.PushUndo(make("* v1\n", "n1", 1));
-  h.PushUndo(make("* v2\n", "n2", 2));
+  h.CommitEdit("* v1\n", view("n1", 1), "* v2\n", view("n2", 2),
+               EditKind::InlineEdit, "v2");
+  h.CommitEdit("* v2\n", view("n2", 2), "* v3\n", view("n3", 3),
+               EditKind::InlineEdit, "v3");
   CHECK(h.UndoCount() == 2);
 
-  auto u1 = h.Undo(make("* v3\n", "n3", 3));
+  auto u1 = h.Undo(view("n3", 3));
   REQUIRE(u1.has_value());
-  CHECK(u1->doc.raw_source == "* v2\n");
-  CHECK(u1->cursor_node_id == "n2");
-  CHECK(u1->scroll_y == 2);
+  CHECK(u1->raw_source == "* v2\n");
+  REQUIRE(u1->view_state.has_value());
+  CHECK(u1->view_state->cursor_node_id == "n2");
+  CHECK(u1->view_state->scroll_y == 2);
   CHECK(h.RedoCount() == 1);
 
-  auto u2 = h.Undo(std::move(*u1));
+  auto u2 = h.Undo(view("n2", 2));
   REQUIRE(u2.has_value());
-  CHECK(u2->doc.raw_source == "* v1\n");
+  CHECK(u2->raw_source == "* v1\n");
 
-  auto r1 = h.Redo(std::move(*u2));
+  auto r1 = h.Redo(view("n1", 1));
   REQUIRE(r1.has_value());
-  CHECK(r1->doc.raw_source == "* v2\n");
+  CHECK(r1->raw_source == "* v2\n");
 
-  // Pushing a new change invalidates redo stack.
-  h.PushUndo(std::move(*r1));
+  // Editing after undo creates a sibling branch instead of losing v3.
+  h.CommitEdit("* v2\n", view("n2", 2), "* v2b\n", view("n2b", 4),
+               EditKind::InlineEdit, "v2b");
+  CHECK(h.BranchCount() == 2);
   CHECK_FALSE(h.CanRedo());
 
-  // Count cap evicts oldest snapshot while keeping most recent ones.
-  h.PushUndo(make("* v4\n", "n4", 4));
-  h.PushUndo(make("* v5\n", "n5", 5));
-  CHECK(h.UndoCount() == 3);
-  CHECK(h.Undo(make("* v6\n", "n6", 6))->doc.raw_source == "* v5\n");
+  // Stepping back to v2 exposes both branches (v3 and v2b).
+  auto fork = h.Undo(view("n2b", 4));
+  REQUIRE(fork.has_value());
+  CHECK(fork->child_count == 2);
 
-  // Single entry exceeding max_bytes is still retained.
-  h.PushUndo(make(std::string(100, 'x'), "big", 0));
-  CHECK(h.UndoCount() == 1);
-  CHECK(h.Undo(make("* cur\n", "c", 0))->doc.raw_source.size() == 100);
+  // Exceeding max_nodes prunes oldest unprotected leaf/root while keeping active path.
+  h.CommitEdit("* v2\n", view("n2", 2), "* v4\n", view("n4", 5),
+               EditKind::InlineEdit, "v4");
+  h.CommitEdit("* v4\n", view("n4", 5), "* v5\n", view("n5", 6),
+               EditKind::InlineEdit, "v5");
+  CHECK(h.NodeCount() <= 4);
+  CHECK(h.CurrentSource() == "* v5\n");
+  CHECK(h.Undo()->raw_source == "* v4\n");
 }
 
 TEST_CASE("OrgSyntax highlights underline, comments, hr, blocks, terms, TODO, priorities, dates, cookies, and formulas",
@@ -1586,6 +1625,11 @@ TEST_CASE("OrgViewModel conceals descriptive links off cursor row and preserves 
   m.motion = ftxui::Mouse::Pressed;
   m.x = 6;
   m.y = 1;
+  CHECK(comp->OnEvent(ftxui::Event::Mouse("", m)));
+  // Link follow waits for non-drag release so dragging across a link selects
+  // text without launching the link target.
+  CHECK(followed.empty());
+  m.motion = ftxui::Mouse::Released;
   CHECK(comp->OnEvent(ftxui::Event::Mouse("", m)));
   CHECK(followed == "id:n-06");
 }
@@ -1914,10 +1958,12 @@ TEST_CASE("OrgViewModel collapses leading headline stars when org_indent is on",
                                       ftxui::Dimension::Fixed(4));
   ftxui::Render(screen, model.Render(60, 4, /*focused=*/true));
   CHECK(row_text(screen, 0, 60) == "* Root");
-  CHECK(row_text(screen, 1, 60) == "┃ ┃ * {USER} Deep go");
+  // Level 2 is skipped between * Root and *** USER, so *** compacts directly
+  // under level 1 with no blank gap column.
+  CHECK(row_text(screen, 1, 60) == "┃ * {USER} Deep go");
 
-  // "┃ ┃ " (4 cols) + "* {USER} Deep " (14 cols) = col 18 hits [[id:n-9][go]].
-  const auto hit = model.LinkAtVisualPos(1, 18, 60);
+  // "┃ " (2 cols) + "* {USER} Deep " (14 cols) = col 16 hits [[id:n-9][go]].
+  const auto hit = model.LinkAtVisualPos(1, 16, 60);
   REQUIRE(hit.has_value());
   CHECK(hit->target == "id:n-9");
 
@@ -1973,20 +2019,22 @@ TEST_CASE("OrgViewModel renders SCHEDULED inline right after headline role",
   OrgViewModel model;
   model.SetSource(doc, /*apply_default_folds=*/true);
   const auto rows = render_rows(model, 90, 12);
-  CHECK(rows[0] == "┃ * {USER} SCHEDULED: <2026-12-11 Fri 10:30> Ping go");
-  CHECK(rows[1] == "┃ ┃ body one");
-  CHECK(rows[2] == "┃ * {USER} SCHEDULED: [2026-12-11 Fri 09:22] Done item");
-  CHECK(rows[3] == "┃ ┃ CLOSED: [2026-12-11 Fri 09:22]");
-  CHECK(rows[4] == "┃ * {USER} SCHEDULED: <2026-12-11 Fri 11:00> With deadline");
-  CHECK(rows[5] == "┃ ┃ DEADLINE: <2026-12-12 Sat>");
+  // Top-level "**" headings have no level-1 ancestor, so they start flush left
+  // until "* TODO Plain task" opens level 1.
+  CHECK(rows[0] == "* {USER} SCHEDULED: <2026-12-11 Fri 10:30> Ping go");
+  CHECK(rows[1] == "┃ body one");
+  CHECK(rows[2] == "* {USER} SCHEDULED: [2026-12-11 Fri 09:22] Done item");
+  CHECK(rows[3] == "┃ CLOSED: [2026-12-11 Fri 09:22]");
+  CHECK(rows[4] == "* {USER} SCHEDULED: <2026-12-11 Fri 11:00> With deadline");
+  CHECK(rows[5] == "┃ DEADLINE: <2026-12-12 Sat>");
   CHECK(rows[6] == "* SCHEDULED: <2026-12-11 Fri 12:00> [TODO] Plain task");
   CHECK(rows[7] == "┃ * {USER} SCHEDULED: <2026-12-11 Fri 13:00 +1d> After props");
   CHECK(rows[8] == "┃ ┃ :PROPERTIES:...");
   CHECK(rows[9].empty());
 
   // Link hit-test accounts for the inlined SCHEDULED span.
-  // "┃ * {USER} SCHEDULED: <2026-12-11 Fri 10:30> Ping " = 50 cols.
-  const auto hit = model.LinkAtVisualPos(0, 50, 90);
+  // "* {USER} SCHEDULED: <2026-12-11 Fri 10:30> Ping " = 48 cols.
+  const auto hit = model.LinkAtVisualPos(0, 48, 90);
   REQUIRE(hit.has_value());
   CHECK(hit->target == "id:n-1");
 
@@ -1995,8 +2043,8 @@ TEST_CASE("OrgViewModel renders SCHEDULED inline right after headline role",
   const uint32_t e = static_cast<uint32_t>(doc.find("body one") - 1);
   REQUIRE(model.BeginInlineEdit(s, e, s, 90, 12));
   const auto edit_rows = render_rows(model, 90, 12);
-  CHECK(edit_rows[0] == "┃ ** USER Ping [[id:n-1][go]]");
-  CHECK(edit_rows[1] == "┃ ┃ SCHEDULED: <2026-12-11 Fri 10:30>");
+  CHECK(edit_rows[0] == "** USER Ping [[id:n-1][go]]");
+  CHECK(edit_rows[1] == "┃ SCHEDULED: <2026-12-11 Fri 10:30>");
   model.EndInlineEdit();
 
   // Also works when org_indent is disabled.
@@ -2011,5 +2059,872 @@ TEST_CASE("OrgViewModel renders SCHEDULED inline right after headline role",
   OrgViewModel sum;
   sum.SetSource("** SUMMARY Context summary\n:PROPERTIES:\n:ID: s1\n:END:\n- Goal :: ship\n", true);
   const auto sum_rows = render_rows(sum, 60, 3);
-  CHECK(sum_rows[0] == "┃ * {SUMMARY} Context summary");
+  CHECK(sum_rows[0] == "* {SUMMARY} Context summary");
+}
+
+TEST_CASE("OrgSyntax incremental ReplaceRange matches fresh Parse byte-for-byte",
+          "[ftxui-org][syntax][incremental]") {
+  auto expect_identical = [](const OrgSnapshot& inc, const OrgSnapshot& ref,
+                             const std::string& label) {
+    INFO("Edit step: " << label);
+    REQUIRE(inc.source == ref.source);
+    REQUIRE(inc.line_starts == ref.line_starts);
+    REQUIRE(inc.line_ends == ref.line_ends);
+    REQUIRE(inc.headline_lines == ref.headline_lines);
+    REQUIRE(inc.new_thread_lines == ref.new_thread_lines);
+    REQUIRE(inc.hr_lines == ref.hr_lines);
+
+    REQUIRE(inc.folds.size() == ref.folds.size());
+    for (size_t i = 0; i < ref.folds.size(); ++i) {
+      INFO("fold[" << i << "]");
+      CHECK(inc.folds[i].kind == ref.folds[i].kind);
+      CHECK(inc.folds[i].start_line == ref.folds[i].start_line);
+      CHECK(inc.folds[i].end_line == ref.folds[i].end_line);
+      CHECK(inc.folds[i].level == ref.folds[i].level);
+      CHECK(inc.folds[i].name == ref.folds[i].name);
+    }
+
+    REQUIRE(inc.links.size() == ref.links.size());
+    for (size_t i = 0; i < ref.links.size(); ++i) {
+      INFO("link[" << i << "]");
+      CHECK(inc.links[i].line == ref.links[i].line);
+      CHECK(inc.links[i].start_byte == ref.links[i].start_byte);
+      CHECK(inc.links[i].end_byte == ref.links[i].end_byte);
+      CHECK(inc.links[i].kind == ref.links[i].kind);
+      CHECK(inc.links[i].target == ref.links[i].target);
+      CHECK(inc.links[i].label == ref.links[i].label);
+      CHECK(inc.links[i].attr_width_px == ref.links[i].attr_width_px);
+    }
+
+    REQUIRE(inc.formulas.size() == ref.formulas.size());
+    for (size_t i = 0; i < ref.formulas.size(); ++i) {
+      INFO("formula[" << i << "]");
+      CHECK(inc.formulas[i].line == ref.formulas[i].line);
+      CHECK(inc.formulas[i].end_line == ref.formulas[i].end_line);
+      CHECK(inc.formulas[i].start_byte == ref.formulas[i].start_byte);
+      CHECK(inc.formulas[i].end_byte == ref.formulas[i].end_byte);
+      CHECK(inc.formulas[i].display == ref.formulas[i].display);
+      CHECK(inc.formulas[i].tex == ref.formulas[i].tex);
+    }
+
+    REQUIRE(inc.checkboxes.size() == ref.checkboxes.size());
+    for (size_t i = 0; i < ref.checkboxes.size(); ++i) {
+      INFO("checkbox[" << i << "]");
+      CHECK(inc.checkboxes[i].line == ref.checkboxes[i].line);
+      CHECK(inc.checkboxes[i].state_byte == ref.checkboxes[i].state_byte);
+      CHECK(inc.checkboxes[i].state == ref.checkboxes[i].state);
+    }
+
+    REQUIRE(inc.blocks.size() == ref.blocks.size());
+    for (size_t i = 0; i < ref.blocks.size(); ++i) {
+      INFO("block[" << i << "]");
+      CHECK(inc.blocks[i].start_line == ref.blocks[i].start_line);
+      CHECK(inc.blocks[i].end_line == ref.blocks[i].end_line);
+      CHECK(inc.blocks[i].content_start_line == ref.blocks[i].content_start_line);
+      CHECK(inc.blocks[i].content_end_line == ref.blocks[i].content_end_line);
+      CHECK(inc.blocks[i].block_type == ref.blocks[i].block_type);
+      CHECK(inc.blocks[i].language == ref.blocks[i].language);
+      CHECK(inc.blocks[i].header_args == ref.blocks[i].header_args);
+    }
+
+    REQUIRE(inc.highlights.size() == ref.highlights.size());
+    for (size_t i = 0; i < ref.highlights.size(); ++i) {
+      INFO("highlight[" << i << "]");
+      CHECK(inc.highlights[i].start_byte == ref.highlights[i].start_byte);
+      CHECK(inc.highlights[i].end_byte == ref.highlights[i].end_byte);
+      CHECK(inc.highlights[i].kind == ref.highlights[i].kind);
+    }
+  };
+
+  const std::string initial =
+      "#+TITLE: Incremental Equivalence Torture\n"
+      "#+TODO: TODO WIP | DONE\n"
+      "\n"
+      "* USER First section :dev:\n"
+      ":PROPERTIES:\n"
+      ":ID: s-1\n"
+      ":THREAD: new\n"
+      ":END:\n"
+      "Plain paragraph line one with *bold* and https://example.com.\n"
+      "Plain paragraph line two for fast typing.\n"
+      "\n"
+      "\n"
+      "\n"
+      "\n"
+      "* WIP Second section\n"
+      "#+ATTR_ORG: :width 400\n"
+      "[[file:diagram.png]] caption text\n"
+      "\n"
+      "- [ ] Task alpha :: description term\n"
+      "unindented line right after list\n"
+      "\n"
+      "#+begin_src cpp\n"
+      "int square(int x) { return x * x; }\n"
+      "#+end_src\n"
+      "\n"
+      "#+begin_quote\n"
+      "Quoted *emphasis* line.\n"
+      "#+end_quote\n"
+      "\n"
+      "| col1 | col2 |\n"
+      "|------+------|\n"
+      "| a    | b    |\n"
+      "\n"
+      "See footnote [fn:1] and inline $a+b$.\n"
+      "\n"
+      "[fn:1] Footnote body line.\n"
+      "Footnote continuation line.\n"
+      "\n"
+      "* ASSISTANT Third section\n"
+      ":THINKING:\n"
+      "thought 1\n"
+      "thought 2\n"
+      ":END:\n"
+      "Final tail paragraph.\n";
+
+  OrgSyntax inc;
+  inc.Parse(initial);
+
+  auto apply_and_verify = [&](uint32_t s, uint32_t e, std::string_view rep,
+                              const std::string& label) {
+    const OrgSnapshot& got = inc.ReplaceRange(s, e, rep);
+    OrgSyntax fresh;
+    const OrgSnapshot& expected = fresh.Parse(got.source);
+    expect_identical(got, expected, label);
+  };
+
+  auto replace_substr = [&](std::string_view needle, std::string_view rep,
+                            const std::string& label) {
+    const size_t pos = inc.Snapshot().source.find(needle);
+    REQUIRE(pos != std::string::npos);
+    apply_and_verify(static_cast<uint32_t>(pos),
+                     static_cast<uint32_t>(pos + needle.size()), rep, label);
+  };
+
+  // 1. Tier-1 single-line plain typing, Cyrillic, inline markup, link edits.
+  replace_substr("fast typing.", "fast typing! Привет", "tier1 plain+cyrillic");
+  replace_substr("Привет", "*Привет* /мир/ ~code~", "tier1 inline emphasis");
+  replace_substr("~code~", "https://orgmode.org", "tier1 bare url");
+  replace_substr("https://orgmode.org", "plain again", "tier1 remove url");
+  replace_substr("plain again", "", "tier1 delete partial line");
+
+  // 2. Pending Tier-1 edits followed by structural Tier-2 edit in another section.
+  replace_substr("thought 2", "thought 2\nthought 3", "tier2 after pending edits");
+
+  // 3. Blank <-> non-blank transition inside trailing blank lines of First section.
+  {
+    const size_t pos = inc.Snapshot().source.find("\n\n\n\n* WIP");
+    REQUIRE(pos != std::string::npos);
+    apply_and_verify(static_cast<uint32_t>(pos + 3),
+                     static_cast<uint32_t>(pos + 3), "woke up blank line",
+                     "blank->nonblank grows section fold");
+    replace_substr("woke up blank line", "",
+                   "nonblank->blank shrinks section fold");
+  }
+
+  // 4. Listitem indentation toggle creating/removing FoldKind::ListItem.
+  replace_substr("unindented line right after list",
+                 "  unindented line right after list",
+                 "indent into listitem continuation");
+  replace_substr("  unindented line right after list",
+                 "unindented line right after list",
+                 "dedent out of listitem continuation");
+
+  // 5. Code block interior edit + second edit outside (LRU cache hit).
+  replace_substr("return x * x;", "return x * x + 1;", "edit inside cpp src");
+  replace_substr("Final tail paragraph.", "Final tail paragraph edited.",
+                 "tier1 edit after cpp edit");
+
+  // 6. Insert sibling headline splitting section fold, then delete it.
+  replace_substr("Plain paragraph line two for ",
+                 "* Inserted sibling\nPlain paragraph line two for ",
+                 "insert sibling headline");
+  replace_substr("* Inserted sibling\n", "", "delete sibling headline");
+
+  // 7. #+ATTR_ORG directive edit and editing paragraph with [[file:...]].
+  replace_substr("#+ATTR_ORG: :width 400", "#+ATTR_ORG: :width 640",
+                 "change ATTR_ORG width");
+  replace_substr("caption text", "updated caption",
+                 "edit paragraph under ATTR_ORG");
+
+  // 8. #+TODO directive edit.
+  replace_substr("#+TODO: TODO WIP | DONE", "#+TODO: TODO REVIEW | DONE",
+                 "change #+TODO keywords");
+
+  // 9. :THREAD: property toggle inside :PROPERTIES: drawer.
+  replace_substr(":THREAD: new", ":THREAD: old", "disable :THREAD: new");
+  replace_substr(":THREAD: old", ":THREAD: new", "re-enable :THREAD: new");
+
+  // 10. Checkbox, table, footnote, hr, multi-line formula (non-empty & empty).
+  replace_substr("- [ ] Task alpha", "- [X] Task alpha", "toggle checkbox");
+  replace_substr("| a    | b    |", "| *a*  | b2   |", "edit table cell");
+  replace_substr("Footnote continuation line.",
+                 "Footnote continuation edited.", "edit fndef description");
+  replace_substr("Final tail paragraph edited.", "-----",
+                 "turn plain line into hr");
+  replace_substr("-----", "$$\nE = mc^2\n$$", "multiline display formula");
+  replace_substr("E = mc^2", "   ", "empty multiline display formula");
+  replace_substr("$$\n   \n$$", "Back to plain text.", "remove display formula");
+
+  // 11. Append after final newline (creates a new line) and trim back.
+  {
+    const uint32_t eof = static_cast<uint32_t>(inc.Snapshot().source.size());
+    apply_and_verify(eof, eof, "EOF line without newline", "append after eof nl");
+    apply_and_verify(eof, static_cast<uint32_t>(inc.Snapshot().source.size()),
+                     "", "remove eof line");
+  }
+
+  // 12. Hermetic multi-section differential test (mirrors real session editing).
+  {
+    std::string synth;
+    synth.reserve(8192);
+    synth += "#+TITLE: Synthetic Session\n#+MODEL: test-model\n\n";
+    for (int s = 1; s <= 12; ++s) {
+      synth += "* Topic " + std::to_string(s) + "\n";
+      synth += "** USER Question " + std::to_string(s) + "\n";
+      synth += ":PROPERTIES:\n:ID: u-" + std::to_string(s) + "\n:END:\n";
+      synth += "Prompt paragraph " + std::to_string(s) + " with *bold* and =code=.\n\n";
+      synth += "** ASSISTANT Answer " + std::to_string(s) + "\n";
+      synth += ":PROPERTIES:\n:ID: a-" + std::to_string(s) + "\n:STATUS: done\n:END:\n";
+      synth += ":THINKING:\nStep " + std::to_string(s) + " reasoning.\n:END:\n";
+      synth += "Reply line " + std::to_string(s) + ".\n";
+      synth += "**** Skipped Deep Heading " + std::to_string(s) + "\n";
+      synth += "#+begin_src cpp\nint x" + std::to_string(s) + " = " +
+               std::to_string(s) + ";\n#+end_src\n\n";
+    }
+    OrgSyntax synth_inc;
+    synth_inc.Parse(synth);
+
+    auto synth_edit = [&](uint32_t s, uint32_t e, std::string_view rep,
+                          const std::string& label) {
+      const OrgSnapshot& got = synth_inc.ReplaceRange(s, e, rep);
+      OrgSyntax fresh;
+      const OrgSnapshot& expected = fresh.Parse(got.source);
+      expect_identical(got, expected, label);
+    };
+
+    const size_t mid = synth_inc.Snapshot().source.size() / 2;
+    const size_t nl = synth_inc.Snapshot().source.find('\n', mid);
+    REQUIRE(nl != std::string::npos);
+    const uint32_t ins_pos = static_cast<uint32_t>(nl + 1);
+    const std::string branch =
+        "*** USER Draft branch\n"
+        ":PROPERTIES:\n"
+        ":ID: diff-test-1\n"
+        ":END:\n"
+        "hello world\n";
+    synth_edit(ins_pos, ins_pos, branch, "synth insert branch");
+    const uint32_t word_pos =
+        static_cast<uint32_t>(synth_inc.Snapshot().source.find("hello world"));
+    synth_edit(word_pos + 5, word_pos + 5, "!", "synth tier1 char 1");
+    synth_edit(word_pos + 6, word_pos + 6, " мир", "synth tier1 cyrillic");
+    synth_edit(word_pos + 6, word_pos + 13, " *bold*", "synth tier1 bold");
+    synth_edit(word_pos + 5, word_pos + 5, "\nsecond line", "synth tier2 newline");
+    synth_edit(ins_pos,
+               ins_pos + static_cast<uint32_t>(branch.size() + 20), "",
+               "synth undo branch");
+  }
+
+  // 13. Consecutive OrgViewModel fast single-line layout patches (WITHOUT
+  // resetting layout between keystrokes) match a fresh full EnsureLayout,
+  // including skipped-level headings.
+  {
+    const std::string doc =
+        "* USER Edit layout\n"
+        "**** Skipped deep block\n"
+        "short line\n"
+        "\n"
+        "| colA | colB |\n"
+        "|------+------|\n"
+        "| x    | y    |\n"
+        "* ASSISTANT Tail\n"
+        "tail body\n";
+    OrgViewModel vm;
+    vm.SetSource(doc, /*apply_default_folds=*/false);
+    const uint32_t s = static_cast<uint32_t>(doc.find("short line"));
+    const uint32_t e = s + 10;
+    REQUIRE(vm.BeginInlineEdit(s, e, e, 24, 15));
+
+    auto verify_against_fresh = [&](const std::string& label) {
+      INFO(label);
+      const auto patched_rows = vm.Rows(24);
+      OrgViewModel fresh;
+      fresh.SetSource(vm.Snapshot().source, /*apply_default_folds=*/false);
+      REQUIRE(fresh.BeginInlineEdit(s, s + static_cast<uint32_t>(vm.EditedText().size()),
+                                    vm.CaretByte(), 24, 15));
+      const auto full_rows = fresh.Rows(24);
+      REQUIRE(patched_rows.size() == full_rows.size());
+      for (size_t i = 0; i < full_rows.size(); ++i) {
+        CHECK(patched_rows[i].source_line == full_rows[i].source_line);
+        CHECK(patched_rows[i].byte_start == full_rows[i].byte_start);
+        CHECK(patched_rows[i].byte_end == full_rows[i].byte_end);
+        CHECK(patched_rows[i].continuation == full_rows[i].continuation);
+        CHECK(patched_rows[i].guide_levels == full_rows[i].guide_levels);
+        CHECK(patched_rows[i].guide_present_mask ==
+              full_rows[i].guide_present_mask);
+        CHECK(patched_rows[i].indent_cols == full_rows[i].indent_cols);
+        CHECK(patched_rows[i].table_row_idx == full_rows[i].table_row_idx);
+      }
+    };
+
+    // Type consecutive characters across multiple wrap transitions without invalidating vm.
+    int step = 0;
+    for (std::string_view ch : {" ", "w", "o", "r", "d", " ", "п", "р", "и", "в", "е", "т", " ", "w", "r", "a", "p", "p", "e", "d"}) {
+      REQUIRE(vm.HandleEditEvent(ftxui::Event::Character(std::string(ch)), 24, 15));
+      verify_against_fresh("type step " + std::to_string(++step));
+    }
+    for (int i = 0; i < 12; ++i) {
+      REQUIRE(vm.HandleEditEvent(ftxui::Event::Backspace, 24, 15));
+      verify_against_fresh("backspace step " + std::to_string(i));
+    }
+    vm.EndInlineEdit();
+  }
+}
+
+TEST_CASE("OrgViewModel omits phantom vertical guides for skipped heading levels",
+          "[ftxui-org][indent-guides]") {
+  const std::string doc =
+      "* ASSISTANT Reply\n"
+      "**** Deep intro\n"
+      "intro body\n"
+      "** Section A\n"
+      "body A\n"
+      "**** Deep leaf\n"
+      "leaf line 1\n"
+      "\n"
+      "leaf line 2\n"
+      "\n"
+      "** TOOL Done\n";
+
+  OrgViewModel model;
+  model.SetSource(doc, /*apply_default_folds=*/false);
+  // Mark all headlines in the ASSISTANT block read-only (as orgness does).
+  model.SetReadonlyHeadlineLines({0, 1, 3, 5, 10});
+
+  auto row_text = [](const ftxui::Screen& scr, int y, int w) {
+    std::string out;
+    for (int x = 0; x < w; ++x) {
+      out += scr.PixelAt(x, y).character;
+    }
+    while (!out.empty() && out.back() == ' ') {
+      out.pop_back();
+    }
+    return out;
+  };
+
+  auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(60),
+                                      ftxui::Dimension::Fixed(12));
+  ftxui::Render(screen, model.Render(60, 12, /*focused=*/true));
+
+  // Level 1 -> Level 4 skips levels 2 and 3: compact directly under Level 1
+  // with zero blank gap columns and no phantom "┃" bars.
+  CHECK(row_text(screen, 0, 60) == "* {ASSISTANT} Reply");
+  CHECK(row_text(screen, 1, 60) == "┃ * Deep intro");
+  CHECK(row_text(screen, 2, 60) == "┃ ┃ intro body");
+
+  // Level 2 opens cleanly under Level 1.
+  CHECK(row_text(screen, 3, 60) == "┃ * Section A");
+  CHECK(row_text(screen, 4, 60) == "┃ ┃ body A");
+
+  // Level 2 -> Level 4 skips level 3: compact directly under Level 2.
+  CHECK(row_text(screen, 5, 60) == "┃ ┃ * Deep leaf");
+  CHECK(row_text(screen, 6, 60) == "┃ ┃ ┃ leaf line 1");
+  CHECK(row_text(screen, 7, 60) == "┃ ┃ ┃");
+  CHECK(row_text(screen, 8, 60) == "┃ ┃ ┃ leaf line 2");
+  // Blank separator before sibling "** TOOL Done" closes both Level 4 & Level 2.
+  CHECK(row_text(screen, 9, 60) == "┃");
+  CHECK(row_text(screen, 10, 60) == "┃ * {TOOL} Done");
+
+  // Every visible "┃" inside the read-only ASSISTANT block must be read-only gray.
+  const auto ro_gray = ftxui::Color::RGB(140, 146, 158);
+  for (int y = 1; y <= 10; ++y) {
+    for (int x = 0; x < 10; ++x) {
+      if (screen.PixelAt(x, y).character == "┃") {
+        CHECK(screen.PixelAt(x, y).foreground_color == ro_gray);
+      }
+    }
+  }
+
+  // Narrow mode (indent_base_level = 2) keeps skipped-level compaction aligned.
+  model.SetIndentBaseLevel(2);
+  auto narrowed = ftxui::Screen::Create(ftxui::Dimension::Fixed(60),
+                                        ftxui::Dimension::Fixed(12));
+  ftxui::Render(narrowed, model.Render(60, 12, /*focused=*/true));
+  CHECK(row_text(narrowed, 3, 60) == "* Section A");
+  CHECK(row_text(narrowed, 5, 60) == "┃ * Deep leaf");
+  CHECK(row_text(narrowed, 6, 60) == "┃ ┃ leaf line 1");
+}
+
+TEST_CASE("OrgSyntax THINKING drawer fast path and OrgViewModel streaming fast paths match fresh parse/layout",
+          "[ftxui-org][streaming][fast-path]") {
+  const std::string base_doc =
+      "* USER Question\n"
+      ":PROPERTIES:\n"
+      ":ID: u1\n"
+      ":END:\n"
+      "Ask something\n\n"
+      "* ASSISTANT THINKING\n"
+      ":PROPERTIES:\n"
+      ":ID: a1\n"
+      ":STATUS: running\n"
+      ":END:\n"
+      ":THINKING:\n"
+      "Initial thought\n"
+      ":END:\n\n"
+      "* USER Later section\n"
+      "| k | v |\n"
+      "|---+---|\n"
+      "| a | 1 |\n"
+      "[[https://example.com][link]] and $x^2$\n";
+
+  // 1. OrgSyntax::ReplaceRange inside :THINKING: matches fresh OrgSyntax::Parse
+  // across single-line append, multi-line insert before :END:, blank line,
+  // deletion, and subsequent structural edit (pending_edits replay).
+  {
+    OrgSyntax inc;
+    inc.Parse(base_doc);
+
+    auto check_snap_eq = [&](const std::string& label) {
+      INFO(label);
+      const OrgSnapshot& got = inc.Snapshot();
+      OrgSyntax fresh;
+      const OrgSnapshot& exp = fresh.Parse(got.source);
+      REQUIRE(got.source == exp.source);
+      REQUIRE(got.line_starts == exp.line_starts);
+      REQUIRE(got.line_ends == exp.line_ends);
+      REQUIRE(got.headline_lines == exp.headline_lines);
+      REQUIRE(got.new_thread_lines == exp.new_thread_lines);
+      REQUIRE(got.hr_lines == exp.hr_lines);
+      REQUIRE(got.folds.size() == exp.folds.size());
+      for (size_t i = 0; i < exp.folds.size(); ++i) {
+        CHECK(got.folds[i].kind == exp.folds[i].kind);
+        CHECK(got.folds[i].start_line == exp.folds[i].start_line);
+        CHECK(got.folds[i].end_line == exp.folds[i].end_line);
+        CHECK(got.folds[i].name == exp.folds[i].name);
+      }
+      REQUIRE(got.blocks.size() == exp.blocks.size());
+      REQUIRE(got.links.size() == exp.links.size());
+      for (size_t i = 0; i < exp.links.size(); ++i) {
+        CHECK(got.links[i].line == exp.links[i].line);
+        CHECK(got.links[i].start_byte == exp.links[i].start_byte);
+        CHECK(got.links[i].end_byte == exp.links[i].end_byte);
+      }
+      REQUIRE(got.formulas.size() == exp.formulas.size());
+      for (size_t i = 0; i < exp.formulas.size(); ++i) {
+        CHECK(got.formulas[i].line == exp.formulas[i].line);
+        CHECK(got.formulas[i].start_byte == exp.formulas[i].start_byte);
+        CHECK(got.formulas[i].end_byte == exp.formulas[i].end_byte);
+      }
+      REQUIRE(got.highlights.size() == exp.highlights.size());
+      for (size_t i = 0; i < exp.highlights.size(); ++i) {
+        CHECK(got.highlights[i].start_byte == exp.highlights[i].start_byte);
+        CHECK(got.highlights[i].end_byte == exp.highlights[i].end_byte);
+        CHECK(got.highlights[i].kind == exp.highlights[i].kind);
+      }
+    };
+
+    // Append onto the existing thinking line (single-line fast path).
+    uint32_t p = static_cast<uint32_t>(
+        inc.Snapshot().source.find("Initial thought") + 15);
+    inc.ReplaceRange(p, p, " with more detail");
+    check_snap_eq("thinking single-line append");
+
+    // Insert multiple lines + blank line right before :END:.
+    uint32_t end_pos = static_cast<uint32_t>(
+        inc.Snapshot().source.rfind(":END:\n\n* USER Later"));
+    inc.ReplaceRange(end_pos, end_pos, "\nSecond paragraph\nThird line\n");
+    check_snap_eq("thinking multi-line insert before :END:");
+
+    // Delete across lines inside :THINKING:.
+    uint32_t del_s = static_cast<uint32_t>(
+        inc.Snapshot().source.find("Second paragraph"));
+    uint32_t del_e =
+        static_cast<uint32_t>(inc.Snapshot().source.find("Third line"));
+    inc.ReplaceRange(del_s, del_e, "Replaced ");
+    check_snap_eq("thinking cross-line replace");
+
+    // Fail-closed fallback + pending_edits replay: change THINKING -> STREAMING
+    // and add streamed answer text outside the drawer.
+    uint32_t hdr = static_cast<uint32_t>(
+        inc.Snapshot().source.find("THINKING\n"));
+    inc.ReplaceRange(hdr, hdr + 8, "STREAMING");
+    check_snap_eq("structural edit replays pending thinking edits");
+  }
+
+  // 2. OrgViewModel Fast Path A (folded :THINKING:) and Fast Path B (unfolded
+  // streaming plain line without editing_) match fresh EnsureLayout.
+  auto verify_vm_matches_fresh = [](OrgViewModel& vm,
+                                    bool folded_thinking,
+                                    int width,
+                                    const std::string& label) {
+    INFO(label);
+    const auto got_rows = vm.Rows(width);
+    OrgViewModel fresh;
+    fresh.SetSource(vm.Snapshot().source, /*apply_default_folds=*/true);
+    fresh.SetDrawerFolded("THINKING", folded_thinking);
+    const auto exp_rows = fresh.Rows(width);
+    REQUIRE(got_rows.size() == exp_rows.size());
+    for (size_t i = 0; i < exp_rows.size(); ++i) {
+      CHECK(got_rows[i].source_line == exp_rows[i].source_line);
+      CHECK(got_rows[i].byte_start == exp_rows[i].byte_start);
+      CHECK(got_rows[i].byte_end == exp_rows[i].byte_end);
+      CHECK(got_rows[i].continuation == exp_rows[i].continuation);
+      CHECK(got_rows[i].is_folded == exp_rows[i].is_folded);
+      CHECK(got_rows[i].guide_levels == exp_rows[i].guide_levels);
+      CHECK(got_rows[i].indent_cols == exp_rows[i].indent_cols);
+      CHECK(got_rows[i].table_row_idx == exp_rows[i].table_row_idx);
+    }
+  };
+
+  {
+    OrgViewModel vm;
+    vm.SetSource(base_doc, /*apply_default_folds=*/true);
+    vm.SetDrawerFolded("THINKING", true);
+    (void)vm.Rows(40);
+    // Repeated no-op fold/readonly calls keep layout intact.
+    vm.SetDrawerFolded("THINKING", true);
+    vm.SetReadonlyHeadlineLines({6});
+    vm.SetReadonlyHeadlineLines({6});
+
+    for (int i = 0; i < 6; ++i) {
+      const uint32_t end_pos = static_cast<uint32_t>(
+          vm.Snapshot().source.rfind(":END:\n\n* USER Later"));
+      vm.ReplaceRange(end_pos, end_pos,
+                      "Thought line " + std::to_string(i) + "\n");
+      verify_vm_matches_fresh(vm, /*folded_thinking=*/true, 40,
+                              "folded thinking insert " + std::to_string(i));
+    }
+
+    // Unfold :THINKING: and stream onto a single visible line (Fast Path B).
+    vm.SetDrawerFolded("THINKING", false);
+    (void)vm.Rows(30);
+    for (std::string_view tok :
+         {" alpha", " beta", " gamma", " delta", " epsilon", " zeta"}) {
+      const uint32_t pos = static_cast<uint32_t>(
+          vm.Snapshot().source.find("Initial thought") + 15);
+      vm.ReplaceRange(pos, pos, tok);
+      verify_vm_matches_fresh(vm, /*folded_thinking=*/false, 30,
+                              "unfolded single-line stream " +
+                                  std::string(tok));
+    }
+  }
+}
+
+TEST_CASE("OrgViewModel tmux-style mouse drag selection highlights, copies on release, clears immediately, and preserves plain clicks",
+          "[ftxui-org][selection][mouse]") {
+  const auto make_mouse = [](ftxui::Mouse::Button btn,
+                             ftxui::Mouse::Motion motion,
+                             int x,
+                             int y) {
+    ftxui::Mouse m;
+    m.button = btn;
+    m.motion = motion;
+    m.x = x;
+    m.y = y;
+    return ftxui::Event::Mouse("", m);
+  };
+  const ftxui::Color sel_bg = ftxui::Color::RGB(52, 86, 128);
+
+  // 1. Forward & backward drag on ASCII and Cyrillic, live highlight, immediate
+  // copy-and-clear on release, fast flick drag, and Esc cancellation.
+  {
+    const std::string doc =
+        "Hello world!\n"
+        "Привет мир!\n";
+    OrgViewModel model;
+    model.SetSource(doc, /*apply_default_folds=*/false);
+
+    std::vector<std::string> copied;
+    OrgViewCallbacks cbs;
+    cbs.on_copy_selection = [&](const std::string& s) { copied.push_back(s); };
+    auto comp = MakeOrgView({
+        .model = &model,
+        .callbacks = cbs,
+        .width = [] { return 40; },
+        .height = [] { return 6; },
+        .focused = [] { return true; },
+    });
+
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(40),
+                                        ftxui::Dimension::Fixed(6));
+    ftxui::Render(screen, comp->Render());
+
+    // Press on 'H' (0,0) -> pending drag, no selection highlight yet.
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 0, 0)));
+    CHECK(model.IsViewSelecting());
+    CHECK_FALSE(model.HasViewSelection());
+
+    // Drag to 'o' (4,0) -> inclusive cell selection "Hello" with sel_bg.
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Moved, 4, 0)));
+    CHECK(model.HasViewSelection());
+    CHECK(model.ExtractViewSelectedText() == "Hello");
+
+    auto mid_screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(40),
+                                            ftxui::Dimension::Fixed(6));
+    ftxui::Render(mid_screen, comp->Render());
+    for (int x = 0; x <= 4; ++x) {
+      CHECK(mid_screen.PixelAt(x, 0).background_color == sel_bg);
+    }
+    CHECK(mid_screen.PixelAt(5, 0).background_color != sel_bg);
+
+    // Release -> copies "Hello" and immediately clears selection (tmux style).
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 4, 0)));
+    CHECK_FALSE(model.IsViewSelecting());
+    CHECK_FALSE(model.HasViewSelection());
+    REQUIRE(copied.size() == 1);
+    CHECK(copied.back() == "Hello");
+
+    auto post_screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(40),
+                                             ftxui::Dimension::Fixed(6));
+    ftxui::Render(post_screen, comp->Render());
+    CHECK(post_screen.PixelAt(0, 0).background_color != sel_bg);
+
+    // Backward drag (right-to-left) over Cyrillic "Привет" (cols 5 -> 0).
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 5, 1)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Moved, 0, 1)));
+    CHECK(model.ExtractViewSelectedText() == "Привет");
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 0, 1)));
+    CHECK_FALSE(model.HasViewSelection());
+    REQUIRE(copied.size() == 2);
+    CHECK(copied.back() == "Привет");
+
+    // Fast flick drag (Pressed -> Released at different col with no Moved).
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 6, 0)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 10, 0)));
+    REQUIRE(copied.size() == 3);
+    CHECK(copied.back() == "world");
+    CHECK_FALSE(model.HasViewSelection());
+
+    // Escape mid-drag cancels without copying.
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 0, 0)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Moved, 3, 0)));
+    CHECK(model.HasViewSelection());
+    CHECK(comp->OnEvent(ftxui::Event::Escape));
+    CHECK_FALSE(model.IsViewSelecting());
+    CHECK_FALSE(model.HasViewSelection());
+    CHECK(copied.size() == 3);
+  }
+
+  // 2. Wrapped indented paragraph, concealed links, folded :PROPERTIES:, and
+  // pretty tables: skips indent guides & hidden lines, never fires link on drag,
+  // and preserves plain click to follow link / toggle fold.
+  {
+    const std::string doc =
+        "* Heading\n"
+        ":PROPERTIES:\n"
+        ":ID: secret-hidden-id\n"
+        ":END:\n"
+        "See [[https://example.com][Docs]] here.\n"
+        "Alpha beta gamma delta epsilon zeta eta theta.\n"
+        "| Name | Val |\n"
+        "|---+---|\n"
+        "| Foo | Bar |\n";
+    OrgViewModel model;
+    model.SetSource(doc, /*apply_default_folds=*/true);
+
+    std::vector<std::string> copied;
+    std::string followed;
+    OrgViewCallbacks cbs;
+    cbs.on_copy_selection = [&](const std::string& s) { copied.push_back(s); };
+    cbs.on_follow_link = [&](const LinkSpan& l) { followed = l.target; };
+    auto comp = MakeOrgView({
+        .model = &model,
+        .callbacks = cbs,
+        .width = [] { return 30; },
+        .height = [] { return 12; },
+        .focused = [] { return true; },
+    });
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(30),
+                                        ftxui::Dimension::Fixed(12));
+    ftxui::Render(screen, comp->Render());
+
+    // Visual rows under width=30 with indent_step=2:
+    // row 0: "* Heading"
+    // row 1: "│ :PROPERTIES:..." (indent=2; lines 2..3 hidden)
+    // row 2: "│ See Docs here." (indent=2; concealed link)
+    // row 3: "│ Alpha beta gamma delta" (wrapped line)
+    // row 4: "│ epsilon zeta eta theta." (continuation row)
+    // row 5..7: pretty table
+    const auto& rows = model.Rows(30);
+    REQUIRE(rows.size() >= 8);
+    CHECK(rows[2].indent_cols == 2);
+    CHECK(rows[3].source_line == rows[4].source_line);
+
+    // Drag across concealed link on row 2 ("See Docs here.") -> must NOT follow
+    // link, and must copy clean visible text without [[url][ ]].
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 2, 2)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Moved, 15, 2)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 15, 2)));
+    CHECK(followed.empty());
+    REQUIRE(copied.size() == 1);
+    CHECK(copied.back() == "See Docs here.");
+
+    // Plain click (no drag) on "Docs" (col 6, row 2) -> follows link, no copy.
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 6, 2)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 6, 2)));
+    CHECK(followed == "https://example.com");
+    CHECK(copied.size() == 1);
+
+    // Drag across wrapped paragraph rows 3 -> 4 -> continuous unwrapped text,
+    // zero indent guides ("│ ").
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 2, 3)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Moved, 26, 4)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 26, 4)));
+    REQUIRE(copied.size() == 2);
+    CHECK(copied.back() == "Alpha beta gamma delta epsilon zeta eta theta.");
+
+    // Drag from row 0 ("Heading") across folded :PROPERTIES: to row 2 ("See")
+    // -> must NOT include hidden ":ID: secret-hidden-id" or ":END:".
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 2, 0)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Moved, 4, 2)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 4, 2)));
+    REQUIRE(copied.size() == 3);
+    CHECK(copied.back().find("secret-hidden-id") == std::string::npos);
+    CHECK(copied.back().find(":END:") == std::string::npos);
+    CHECK(copied.back() == "Heading\n:PROPERTIES:\nSee");
+
+    // Drag across pretty table cells on row 5 ("│ Name │ Val │"): find visual
+    // row of "| Foo | Bar |" and drag across "Foo" and "Bar".
+    int foo_vrow = -1;
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+      if (model.Snapshot().LineText(rows[static_cast<size_t>(i)].source_line) ==
+          "| Foo | Bar |") {
+        foo_vrow = i;
+        break;
+      }
+    }
+    REQUIRE(foo_vrow >= 0);
+    // indent(2) + "│ "(2) -> "Foo" starts at col 4, "Bar" ends around col 13.
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 4, foo_vrow)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Moved, 13, foo_vrow)));
+    auto tbl_screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(30),
+                                            ftxui::Dimension::Fixed(12));
+    ftxui::Render(tbl_screen, comp->Render());
+    CHECK(tbl_screen.PixelAt(4, foo_vrow).background_color == sel_bg);
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 13, foo_vrow)));
+    REQUIRE(copied.size() == 4);
+    CHECK(copied.back() == "Foo | Bar");
+
+    // Plain click on row 0 twice: first selects row 0, second folds Heading.
+    CHECK_FALSE(model.IsLineFolded(0));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 2, 0)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 2, 0)));
+    CHECK(model.CursorVisualRow() == 0);
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 2, 0)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 2, 0)));
+    CHECK(model.IsLineFolded(0));
+  }
+
+  // 3. Wheel scroll while holding drag extends selection below initial viewport.
+  {
+    std::string doc;
+    for (int i = 0; i < 12; ++i) {
+      doc += "Line " + std::to_string(i) + "\n";
+    }
+    OrgViewModel model;
+    model.SetSource(doc, /*apply_default_folds=*/false);
+
+    std::string copied;
+    OrgViewCallbacks cbs;
+    cbs.on_copy_selection = [&](const std::string& s) { copied = s; };
+    auto comp = MakeOrgView({
+        .model = &model,
+        .callbacks = cbs,
+        .width = [] { return 30; },
+        .height = [] { return 4; },
+        .focused = [] { return true; },
+    });
+    auto screen = ftxui::Screen::Create(ftxui::Dimension::Fixed(30),
+                                        ftxui::Dimension::Fixed(4));
+    ftxui::Render(screen, comp->Render());
+
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Pressed, 0, 0)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Moved, 5, 3)));
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::WheelDown, ftxui::Mouse::Pressed, 5, 3)));
+    CHECK(model.ScrollY() > 0);
+    CHECK(comp->OnEvent(
+        make_mouse(ftxui::Mouse::Left, ftxui::Mouse::Released, 5, 3)));
+    CHECK(copied.find("Line 0") != std::string::npos);
+    CHECK(copied.find("Line 6") != std::string::npos);
+    CHECK_FALSE(model.HasViewSelection());
+  }
+}
+
+TEST_CASE("Review Wave 2 ftxui-org: EOF trailing newline incremental edit, combining UTF-8 selection, and CollectTodoKeywords skips code blocks",
+          "[ftxui-org][syntax][regression]") {
+  // 1. Incremental append right at EOF after a trailing '\n' matches fresh Parse.
+  {
+    OrgSyntax inc;
+    inc.Parse("* First\nhello\n");
+    const uint32_t eof = static_cast<uint32_t>(inc.Snapshot().source.size());
+    inc.ReplaceRange(eof, eof, "* Second\nworld\n");
+    OrgSyntax fresh;
+    fresh.Parse(inc.Snapshot().source);
+    CHECK(inc.Snapshot().headline_lines == fresh.Snapshot().headline_lines);
+    CHECK(inc.Snapshot().folds.size() == fresh.Snapshot().folds.size());
+    CHECK(inc.Snapshot().highlights.size() == fresh.Snapshot().highlights.size());
+  }
+
+  // 2. Zero-width combining mark (e + U+0301 + x) occupies 1 cell for 'e\u0301'
+  // and places 'x' at column 1 without +1 column shift.
+  {
+    OrgViewModel vm;
+    vm.SetSource("e\xCC\x81x\n", /*apply_default_folds=*/false);
+    REQUIRE(vm.BeginViewSelectionAt(0, 1, 20));
+    REQUIRE(vm.ExtendViewSelectionTo(0, 1, 20));
+    CHECK(vm.ExtractViewSelectedText() == "x");
+    vm.ClearViewSelection();
+    REQUIRE(vm.BeginViewSelectionAt(0, 0, 20));
+    REQUIRE(vm.ExtendViewSelectionTo(0, 0, 20));
+    CHECK(vm.ExtractViewSelectedText() == "e\xCC\x81");
+  }
+
+  // 3. CollectTodoKeywords ignores #+TODO: lines inside #+begin_src blocks.
+  {
+    OrgSyntax syn;
+    syn.Parse(
+        "* Notes\n"
+        "#+begin_src org\n"
+        "#+TODO: FAKEKW | FAKEDONE\n"
+        "#+end_src\n"
+        "* FAKEKW should not highlight as TODO\n");
+    bool saw_todo_hl = false;
+    for (const auto& hl : syn.Snapshot().highlights) {
+      if (hl.kind == HighlightKind::TodoKeyword) {
+        saw_todo_hl = true;
+      }
+    }
+    CHECK_FALSE(saw_todo_hl);
+  }
 }

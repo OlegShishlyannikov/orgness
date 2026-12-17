@@ -75,6 +75,13 @@ nlohmann::json BuildAnthropicRequestJson(const ResolvedConfig& config,
       append_user_blocks(std::move(blocks));
     } else if (m.role == Role::Assistant) {
       nlohmann::json blocks = nlohmann::json::array();
+      if (!m.thinking.empty() && !m.thinking_signature.empty()) {
+        blocks.push_back({
+            {"type", "thinking"},
+            {"thinking", m.thinking},
+            {"signature", m.thinking_signature},
+        });
+      }
       if (!m.text.empty()) {
         blocks.push_back({{"type", "text"}, {"text", m.text}});
       }
@@ -142,8 +149,8 @@ class AnthropicProvider final : public LlmProvider {
     if (!api_key.empty()) {
       req.headers.emplace_back("x-api-key: " + std::string(api_key));
     }
-    req.body =
-        BuildAnthropicRequestJson(config, system_prompt, messages, tools).dump();
+    req.body = BuildAnthropicRequestJson(config, system_prompt, messages, tools)
+                   .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 
     TurnResult result;
     std::map<int, ToolCall> pending_calls;
@@ -235,6 +242,9 @@ class AnthropicProvider final : public LlmProvider {
                   on_event(ev);
                 }
               }
+            } else if (dtype == "signature_delta" && d.contains("signature") &&
+                       d["signature"].is_string()) {
+              result.thinking_signature += d["signature"].get<std::string>();
             } else if (dtype == "input_json_delta" &&
                        d.contains("partial_json") &&
                        d["partial_json"].is_string()) {

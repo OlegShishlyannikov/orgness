@@ -1,17 +1,12 @@
 #include "llm/config.hpp"
 #include "util/log.hpp"
+#include "util/subprocess.hpp"
+#include "util/text.hpp"
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
-#include <chrono>
 #include <cmath>
-#include <csignal>
 #include <cstdlib>
-#include <fcntl.h>
-#include <poll.h>
-#include <sys/wait.h>
-#include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
@@ -21,28 +16,6 @@ namespace {
 
 constexpr size_t kMaxSecretStdoutBytes = 8 * 1024;
 constexpr size_t kMaxSecretStderrBytes = 4 * 1024;
-
-std::string_view TrimWs(std::string_view sv) {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                         sv.front() == '\r' || sv.front() == '\n')) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                         sv.back() == '\r' || sv.back() == '\n')) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
-
-std::string ToLowerAscii(std::string_view sv) {
-  std::string out;
-  out.reserve(sv.size());
-  for (char c : sv) {
-    out.push_back(
-        static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
 
 std::string StripTrailingSlashes(std::string_view url) {
   while (!url.empty() && url.back() == '/') {
@@ -62,26 +35,26 @@ std::string DefaultBaseUrl(WireProtocol protocol) {
 std::string UrlOrigin(std::string_view url) {
   const size_t scheme_end = url.find("://");
   if (scheme_end == std::string_view::npos) {
-    return ToLowerAscii(url);
+    return util::ToLowerAscii(url);
   }
   const size_t host_start = scheme_end + 3;
   size_t host_end = url.find_first_of("/?#", host_start);
   if (host_end == std::string_view::npos) {
     host_end = url.size();
   }
-  return ToLowerAscii(url.substr(0, host_end));
+  return util::ToLowerAscii(url.substr(0, host_end));
 }
 
 bool HasHttpScheme(std::string_view url) {
   if (url.size() <= 7) {
     return false;
   }
-  const std::string low = ToLowerAscii(url.substr(0, 8));
+  const std::string low = util::ToLowerAscii(url.substr(0, 8));
   return low.starts_with("https://") || low.starts_with("http://");
 }
 
 std::optional<double> ParseDouble(std::string_view sv) {
-  const std::string s(TrimWs(sv));
+  const std::string s(util::TrimAllWs(sv));
   if (s.empty()) {
     return std::nullopt;
   }
@@ -95,7 +68,7 @@ std::optional<double> ParseDouble(std::string_view sv) {
 }
 
 std::optional<int> ParseInt(std::string_view sv) {
-  const std::string s(TrimWs(sv));
+  const std::string s(util::TrimAllWs(sv));
   if (s.empty()) {
     return std::nullopt;
   }
@@ -111,47 +84,6 @@ std::optional<int> ParseInt(std::string_view sv) {
 struct ScopeLayer {
   std::function<std::optional<std::string_view>(std::string_view)> get;
 };
-
-void DrainFd(int fd, std::string& out, size_t max_bytes, bool& eof) {
-  char buf[1024];
-  while (true) {
-    const ssize_t n = ::read(fd, buf, sizeof(buf));
-    if (n > 0) {
-      if (out.size() < max_bytes) {
-        const size_t take = std::min(max_bytes - out.size(),
-                                     static_cast<size_t>(n));
-        out.append(buf, take);
-      }
-      continue;
-    }
-    if (n == 0) {
-      eof = true;
-      break;
-    }
-    if (errno == EINTR) {
-      continue;
-    }
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      break;
-    }
-    eof = true;
-    break;
-  }
-}
-
-void SetNonBlocking(int fd) {
-  const int flags = ::fcntl(fd, F_GETFL, 0);
-  if (flags >= 0) {
-    (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-  }
-}
-
-void CloseFd(int& fd) {
-  if (fd >= 0) {
-    ::close(fd);
-    fd = -1;
-  }
-}
 
 bool ExtractFirstSecretLine(std::string_view raw,
                             std::string& out_key,
@@ -188,8 +120,8 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
     if (!raw_prof.has_value()) {
       return true;
     }
-    const std::string_view pname = TrimWs(*raw_prof);
-    if (pname.empty() || org::EqualsIgnoreCaseAscii(pname, "none")) {
+    const std::string_view pname = util::TrimAllWs(*raw_prof);
+    if (pname.empty() || util::EqualsIgnoreCaseAscii(pname, "none")) {
       return true;
     }
     if (res.config.profile_name.empty()) {
@@ -240,7 +172,7 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
     const size_t limit = std::min(max_layer_inclusive + 1, layers.size());
     for (size_t i = 0; i < limit; ++i) {
       if (const auto raw = layers[i].get(key)) {
-        const std::string_view trimmed = TrimWs(*raw);
+        const std::string_view trimmed = util::TrimAllWs(*raw);
         if (!trimmed.empty()) {
           if (found_layer) {
             *found_layer = i;
@@ -258,7 +190,7 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
   //    (skipping intermediate layers that do not redeclare PROVIDER).
   size_t provider_layer = last;
   if (const auto prov = lookup("PROVIDER", last, &provider_layer)) {
-    res.config.provider_name = ToLowerAscii(*prov);
+    res.config.provider_name = util::ToLowerAscii(*prov);
   } else {
     res.config.provider_name = "openai";
   }
@@ -269,8 +201,8 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
   size_t provider_scope_end = last;
   for (size_t i = provider_layer + 1; i < layers.size(); ++i) {
     if (const auto anc_prov = layers[i].get("PROVIDER")) {
-      const std::string_view t = TrimWs(*anc_prov);
-      if (!t.empty() && !org::EqualsIgnoreCaseAscii(t, res.config.provider_name)) {
+      const std::string_view t = util::TrimAllWs(*anc_prov);
+      if (!t.empty() && !util::EqualsIgnoreCaseAscii(t, res.config.provider_name)) {
         provider_scope_end = i - 1;
         break;
       }
@@ -300,7 +232,7 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
   size_t key_scope_end = provider_scope_end;
   for (size_t i = base_url_layer + 1; i <= provider_scope_end; ++i) {
     if (const auto anc_url = layers[i].get("BASE_URL")) {
-      const std::string_view t = TrimWs(*anc_url);
+      const std::string_view t = util::TrimAllWs(*anc_url);
       if (!t.empty() && UrlOrigin(StripTrailingSlashes(t)) != active_origin) {
         key_scope_end = i - 1;
         break;
@@ -316,7 +248,7 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
 
   // 3. Resolve READ_API_KEY_COMMAND within key_scope_end.
   if (const auto cmd = lookup("READ_API_KEY_COMMAND", key_scope_end)) {
-    if (!org::EqualsIgnoreCaseAscii(*cmd, "none")) {
+    if (!util::EqualsIgnoreCaseAscii(*cmd, "none")) {
       res.config.read_api_key_command = std::string(*cmd);
     }
   }
@@ -352,7 +284,7 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
     }
   }
   if (const auto re = lookup("REASONING_EFFORT", last)) {
-    const std::string low = ToLowerAscii(*re);
+    const std::string low = util::ToLowerAscii(*re);
     if (low != "none" && low != "minimal" && low != "low" && low != "medium" &&
         low != "high" && low != "xhigh" && low != "max") {
       res.error =
@@ -372,9 +304,9 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
     res.config.max_tool_steps = *parsed;
   }
   if (const auto mm = lookup("MERGE_MODE", last)) {
-    if (org::EqualsIgnoreCaseAscii(*mm, "leaf")) {
+    if (util::EqualsIgnoreCaseAscii(*mm, "leaf")) {
       res.config.merge_leaf_only = true;
-    } else if (org::EqualsIgnoreCaseAscii(*mm, "branch")) {
+    } else if (util::EqualsIgnoreCaseAscii(*mm, "branch")) {
       res.config.merge_leaf_only = false;
     } else {
       res.error = "invalid MERGE_MODE (expected branch or leaf)";
@@ -382,11 +314,11 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
     }
   }
   if (const auto st = lookup("SCHEDULE_TOOLS", last)) {
-    if (org::EqualsIgnoreCaseAscii(*st, "ask")) {
+    if (util::EqualsIgnoreCaseAscii(*st, "ask")) {
       res.config.schedule_tools = ToolApprovalMode::Ask;
-    } else if (org::EqualsIgnoreCaseAscii(*st, "readonly")) {
+    } else if (util::EqualsIgnoreCaseAscii(*st, "readonly")) {
       res.config.schedule_tools = ToolApprovalMode::Readonly;
-    } else if (org::EqualsIgnoreCaseAscii(*st, "auto")) {
+    } else if (util::EqualsIgnoreCaseAscii(*st, "auto")) {
       res.config.schedule_tools = ToolApprovalMode::Auto;
     } else {
       res.error = "invalid SCHEDULE_TOOLS (expected ask, readonly, or auto)";
@@ -429,14 +361,33 @@ ConfigResult ResolveConfig(const org::OrgDocument& doc,
                    res.config.price_cache_write_per_1m)) {
     return res;
   }
+  auto sandbox_rank = [](std::string_view m) -> int {
+    if (util::EqualsIgnoreCaseAscii(m, "workspace-offline")) return 2;
+    if (util::EqualsIgnoreCaseAscii(m, "workspace")) return 1;
+    return 0;
+  };
   if (const auto sb = lookup("SANDBOX", last)) {
-    const std::string low = ToLowerAscii(*sb);
+    const std::string low = util::ToLowerAscii(*sb);
     if (low != "none" && low != "workspace" && low != "workspace-offline") {
       res.error =
           "invalid SANDBOX (expected none, workspace, or workspace-offline)";
       return res;
     }
     res.config.sandbox_mode = low;
+  }
+  // Trust boundary: a document property must never weaken a stricter SANDBOX
+  // configured in the user's global ~/.config/orgness/config.org.
+  if (global_cfg != nullptr && global_cfg->loaded) {
+    std::string global_sb;
+    if (const auto gdef = global_cfg->GetDefault("SANDBOX");
+        gdef && !gdef->empty()) {
+      global_sb = util::ToLowerAscii(*gdef);
+    }
+    if (global_sb == "workspace" || global_sb == "workspace-offline") {
+      if (sandbox_rank(global_sb) > sandbox_rank(res.config.sandbox_mode)) {
+        res.config.sandbox_mode = global_sb;
+      }
+    }
   }
 
   if (res.config.model.empty()) {
@@ -457,7 +408,7 @@ bool SecretCache::Resolve(std::string_view command,
                           int timeout_ms) {
   out_key.clear();
   out_error.clear();
-  const std::string cmd(TrimWs(command));
+  const std::string cmd(util::TrimAllWs(command));
   if (cmd.empty()) {
     util::Log().debug("secret: empty command, skipping authorization");
     return true;
@@ -477,120 +428,35 @@ bool SecretCache::Resolve(std::string_view command,
     return false;
   }
 
-  int out_pipe[2] = {-1, -1};
-  int err_pipe[2] = {-1, -1};
-  if (::pipe(out_pipe) != 0) {
-    out_error = "failed to create pipe for api key command";
+  util::SubprocessSpec spec;
+  spec.shell_command = cmd;
+  spec.timeout_ms = std::max(100, timeout_ms);
+  spec.max_stdout_bytes = kMaxSecretStdoutBytes;
+  spec.max_stderr_bytes = kMaxSecretStderrBytes;
+  spec.merge_stderr_to_stdout = false;
+  spec.is_cancelled = cancelled;
+
+  const auto sub = util::RunSubprocess(spec);
+  if (!sub.has_value()) {
+    out_error = "failed to run api key command: " + sub.error();
+    util::Log().error("secret: exec error cmd='{}' err='{}'", cmd, sub.error());
     return false;
   }
-  if (::pipe(err_pipe) != 0) {
-    CloseFd(out_pipe[0]);
-    CloseFd(out_pipe[1]);
-    out_error = "failed to create stderr pipe for api key command";
-    return false;
-  }
-
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    CloseFd(out_pipe[0]);
-    CloseFd(out_pipe[1]);
-    CloseFd(err_pipe[0]);
-    CloseFd(err_pipe[1]);
-    out_error = "failed to fork api key command";
-    return false;
-  }
-  if (pid == 0) {
-    (void)::setpgid(0, 0);
-    const int devnull = ::open("/dev/null", O_RDONLY);
-    if (devnull >= 0) {
-      (void)::dup2(devnull, STDIN_FILENO);
-      if (devnull > STDERR_FILENO) {
-        ::close(devnull);
-      }
-    }
-    (void)::dup2(out_pipe[1], STDOUT_FILENO);
-    (void)::dup2(err_pipe[1], STDERR_FILENO);
-    ::close(out_pipe[0]);
-    ::close(out_pipe[1]);
-    ::close(err_pipe[0]);
-    ::close(err_pipe[1]);
-    char sh[] = "/bin/sh";
-    char flag[] = "-c";
-    std::string cmd_copy = cmd;
-    char* argv[] = {sh, flag, cmd_copy.data(), nullptr};
-    ::execv("/bin/sh", argv);
-    ::_exit(127);
-  }
-
-  (void)::setpgid(pid, pid);
-  CloseFd(out_pipe[1]);
-  CloseFd(err_pipe[1]);
-  SetNonBlocking(out_pipe[0]);
-  SetNonBlocking(err_pipe[0]);
-
-  std::string stdout_buf;
-  std::string stderr_buf;
-  bool out_eof = false;
-  bool err_eof = false;
-  bool waited = false;
-  bool timed_out = false;
-  bool was_cancelled = false;
-  int status = 0;
-
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::milliseconds(std::max(100, timeout_ms));
-  while (!out_eof || !err_eof || !waited) {
-    if ((cancelled && cancelled()) && !waited) {
-      was_cancelled = true;
-      ::kill(-pid, SIGKILL);
-      break;
-    }
-    if (!waited && std::chrono::steady_clock::now() >= deadline) {
-      timed_out = true;
-      ::kill(-pid, SIGKILL);
-      break;
-    }
-    struct pollfd pfds[2];
-    nfds_t nfds = 0;
-    if (!out_eof) {
-      pfds[nfds++] = {out_pipe[0], POLLIN | POLLHUP | POLLERR, 0};
-    }
-    if (!err_eof) {
-      pfds[nfds++] = {err_pipe[0], POLLIN | POLLHUP | POLLERR, 0};
-    }
-    if (nfds > 0) {
-      (void)::poll(pfds, nfds, 25);
-      if (!out_eof) DrainFd(out_pipe[0], stdout_buf, kMaxSecretStdoutBytes, out_eof);
-      if (!err_eof) DrainFd(err_pipe[0], stderr_buf, kMaxSecretStderrBytes, err_eof);
-    } else if (!waited) {
-      (void)::poll(nullptr, 0, 15);
-    }
-    if (!waited) {
-      const pid_t r = ::waitpid(pid, &status, WNOHANG);
-      if (r == pid || r < 0) {
-        waited = true;
-      }
-    }
-  }
-  CloseFd(out_pipe[0]);
-  CloseFd(err_pipe[0]);
-  if (!waited) {
-    (void)::waitpid(pid, &status, 0);
-  }
-
-  if (was_cancelled) {
+  if (sub->cancelled) {
     out_error = "cancelled";
     util::Log().warn("secret: cancelled cmd='{}'", cmd);
     return false;
   }
-  if (timed_out) {
+  if (sub->timed_out) {
     out_error = "api key command timed out";
     util::Log().error("secret: timed out cmd='{}' timeout_ms={}", cmd,
                       timeout_ms);
     return false;
   }
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    const std::string_view err_msg = TrimWs(stderr_buf);
+  const std::string& stdout_buf = sub->stdout_data;
+  const std::string& stderr_buf = sub->stderr_data;
+  if (sub->term_signal > 0 || sub->exit_code != 0) {
+    const std::string_view err_msg = util::TrimAllWs(stderr_buf);
     if (!err_msg.empty()) {
       const size_t nl = err_msg.find('\n');
       out_error = "api key command failed: " +
@@ -598,8 +464,9 @@ bool SecretCache::Resolve(std::string_view command,
                                   ? err_msg
                                   : err_msg.substr(0, nl));
     } else {
-      out_error = "api key command exited with status " +
-                  std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+      out_error =
+          "api key command exited with status " +
+          std::to_string(sub->term_signal > 0 ? -1 : sub->exit_code);
     }
     util::Log().error("secret: failed cmd='{}' err='{}'", cmd, out_error);
     return false;
@@ -620,7 +487,7 @@ bool SecretCache::Resolve(std::string_view command,
 }
 
 void SecretCache::Invalidate(std::string_view command) {
-  const std::string cmd(TrimWs(command));
+  const std::string cmd(util::TrimAllWs(command));
   const std::lock_guard<std::mutex> lock(mu_);
   cache_.erase(cmd);
 }

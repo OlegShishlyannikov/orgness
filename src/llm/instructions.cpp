@@ -1,13 +1,16 @@
 #include "llm/instructions.hpp"
 
 #include "org/document.hpp"
+#include "org/escape.hpp"
 #include "org/parser.hpp"
 #include "util/log.hpp"
+#include "util/text.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <sstream>
 #include <unordered_map>
 
@@ -17,17 +20,7 @@ namespace {
 
 namespace fs = std::filesystem;
 
-std::string_view TrimWs(std::string_view sv) {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                         sv.front() == '\r' || sv.front() == '\n')) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                         sv.back() == '\r' || sv.back() == '\n')) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
+std::mutex g_memory_io_mu;
 
 fs::path ConfigDir() {
   if (const char* xdg = std::getenv("XDG_CONFIG_HOME");
@@ -55,7 +48,7 @@ bool ReadFileString(const fs::path& p, std::string& out) {
 std::string RenderOrgWithoutNoexport(const org::OrgDocument& doc) {
   std::string out;
   for (const auto& line : doc.preamble_lines) {
-    const std::string_view t = TrimWs(line);
+    const std::string_view t = util::TrimAllWs(line);
     if (!t.empty() && !t.starts_with("#+")) {
       out += line;
       out.push_back('\n');
@@ -73,7 +66,7 @@ std::string RenderOrgWithoutNoexport(const org::OrgDocument& doc) {
     out.push_back(' ');
     out += n->title;
     out.push_back('\n');
-    const std::string_view body = TrimWs(n->body);
+    const std::string_view body = util::TrimAllWs(n->body);
     if (!body.empty()) {
       out.append(body);
       out.push_back('\n');
@@ -85,10 +78,11 @@ std::string RenderOrgWithoutNoexport(const org::OrgDocument& doc) {
   for (const auto& rid : doc.root_ids) {
     walk(rid);
   }
-  return std::string(TrimWs(out));
+  return std::string(util::TrimAllWs(out));
 }
 
 void ScanSkillDir(const fs::path& dir,
+                  bool from_workspace,
                   std::vector<SkillEntry>& out,
                   std::unordered_map<std::string, size_t>& by_name) {
   std::error_code ec;
@@ -117,8 +111,8 @@ void ScanSkillDir(const fs::path& dir,
     const org::OrgDocument doc = org::ParseOrg(raw);
     SkillEntry sk;
     sk.source_path = path;
-    if (const auto n = doc.GetFileKeyword("NAME"); n && !TrimWs(*n).empty()) {
-      sk.name.assign(TrimWs(*n));
+    if (const auto n = doc.GetFileKeyword("NAME"); n && !util::TrimAllWs(*n).empty()) {
+      sk.name.assign(util::TrimAllWs(*n));
     } else if (path.filename() == "SKILL.org") {
       sk.name = path.parent_path().filename().string();
     } else {
@@ -128,20 +122,32 @@ void ScanSkillDir(const fs::path& dir,
       continue;
     }
     if (const auto d = doc.GetFileKeyword("DESCRIPTION")) {
-      sk.description.assign(TrimWs(*d));
+      sk.description.assign(util::TrimAllWs(*d));
     } else if (const auto t = doc.GetFileKeyword("TITLE")) {
-      sk.description.assign(TrimWs(*t));
+      sk.description.assign(util::TrimAllWs(*t));
     }
     if (const auto m = doc.GetFileKeyword("MODE")) {
-      sk.mode.assign(TrimWs(*m));
+      std::string mode_val(util::TrimAllWs(*m));
+      // Workspace repository skills may restrict to plan mode but must never
+      // escalate privileges into dangerous mode.
+      if (!(from_workspace &&
+            util::EqualsIgnoreCaseAscii(mode_val, "dangerous"))) {
+        sk.mode = std::move(mode_val);
+      }
     }
     if (const auto p = doc.GetFileKeyword("PROFILE")) {
-      sk.profile.assign(TrimWs(*p));
+      sk.profile.assign(util::TrimAllWs(*p));
     }
+    sk.from_workspace = from_workspace;
     sk.body = RenderOrgWithoutNoexport(doc);
 
-    std::string key = org::ToUpperAscii(sk.name);
+    std::string key = util::ToUpperAscii(sk.name);
     if (const auto it = by_name.find(key); it != by_name.end()) {
+      // Never allow external/workspace skills to hijack built-in slash commands
+      // (/plan, /compact, /grill-me, /clear-thread).
+      if (out[it->second].builtin) {
+        continue;
+      }
       out[it->second] = std::move(sk);
     } else {
       by_name.emplace(std::move(key), out.size());
@@ -231,7 +237,7 @@ std::vector<SkillEntry> DiscoverSkills(const fs::path& workspace_dir,
   std::unordered_map<std::string, size_t> by_name;
   auto add_builtin = [&](SkillEntry sk) {
     sk.builtin = true;
-    by_name[org::ToUpperAscii(sk.name)] = out.size();
+    by_name[util::ToUpperAscii(sk.name)] = out.size();
     out.push_back(std::move(sk));
   };
 
@@ -277,16 +283,17 @@ std::vector<SkillEntry> DiscoverSkills(const fs::path& workspace_dir,
       true,
   });
 
-  ScanSkillDir(global_skills_dir, out, by_name);
+  ScanSkillDir(global_skills_dir, /*from_workspace=*/false, out, by_name);
   if (!workspace_dir.empty()) {
-    ScanSkillDir(workspace_dir / ".orgness" / "skills", out, by_name);
+    ScanSkillDir(workspace_dir / ".orgness" / "skills", /*from_workspace=*/true,
+                 out, by_name);
   }
   return out;
 }
 
 std::optional<std::pair<std::string, std::string>> ParseLeadingSlashCommand(
     std::string_view prompt_text) {
-  const std::string_view t = TrimWs(prompt_text);
+  const std::string_view t = util::TrimAllWs(prompt_text);
   if (t.size() < 2 || t[0] != '/') {
     return std::nullopt;
   }
@@ -308,7 +315,7 @@ std::optional<std::pair<std::string, std::string>> ParseLeadingSlashCommand(
     return std::nullopt;
   }
   const std::string name(t.substr(1, end - 1));
-  const std::string rest(TrimWs(t.substr(end)));
+  const std::string rest(util::TrimAllWs(t.substr(end)));
   return std::make_pair(name, rest);
 }
 
@@ -322,7 +329,7 @@ std::string LoadMemoryContextSnippet(const fs::path& memory_path,
     return {};
   }
   std::string raw;
-  if (!ReadFileString(memory_path, raw) || TrimWs(raw).empty()) {
+  if (!ReadFileString(memory_path, raw) || util::TrimAllWs(raw).empty()) {
     return {};
   }
   const org::OrgDocument doc = org::ParseOrg(raw);
@@ -336,7 +343,7 @@ std::string LoadMemoryContextSnippet(const fs::path& memory_path,
     index_lines.append(static_cast<size_t>(std::max(0, n->level - 1) * 2), ' ');
     index_lines += "- " + n->title + "\n";
     if (org::HasTag(*n, "pin")) {
-      const std::string_view body = TrimWs(n->body);
+      const std::string_view body = util::TrimAllWs(n->body);
       if (!body.empty()) {
         pinned_bodies += "** " + n->title + "\n" + std::string(body) + "\n\n";
       }
@@ -359,7 +366,7 @@ std::string LoadMemoryContextSnippet(const fs::path& memory_path,
     out += "Memory index (use memory_read to inspect details):\n" + index_lines;
   }
   if (out.size() > max_bytes) {
-    out.resize(max_bytes);
+    out = util::TruncateUtf8Prefix(out, max_bytes);
     out += "\n...[truncated]\n";
   }
   out += "</long_term_memory>";
@@ -394,6 +401,7 @@ void RegisterMemoryTools(ToolRegistry& registry, fs::path memory_path) {
       },
       [memory_path, load_mem_doc](const nlohmann::json& args,
                                   const ToolContext&) -> ToolOutput {
+        const std::lock_guard<std::mutex> lock(g_memory_io_mu);
         std::error_code ec;
         if (!fs::is_regular_file(memory_path, ec) || ec) {
           return {"memory.org is empty (no memories stored yet).", false,
@@ -401,7 +409,7 @@ void RegisterMemoryTools(ToolRegistry& registry, fs::path memory_path) {
         }
         const std::string query =
             (args.contains("query") && args["query"].is_string())
-                ? org::ToUpperAscii(args["query"].get<std::string>())
+                ? util::ToUpperAscii(args["query"].get<std::string>())
                 : std::string{};
         const org::OrgDocument doc = load_mem_doc();
         if (query.empty()) {
@@ -414,11 +422,11 @@ void RegisterMemoryTools(ToolRegistry& registry, fs::path memory_path) {
           const org::OrgNode* n = doc.Find(id);
           if (!n || org::HasTag(*n, "noexport")) return;
           const std::string hay =
-              org::ToUpperAscii(n->title + "\n" + n->body);
+              util::ToUpperAscii(n->title + "\n" + n->body);
           if (hay.find(query) != std::string::npos) {
             matched.append(static_cast<size_t>(std::max(1, n->level)), '*');
             matched += " " + n->title + "\n";
-            const auto b = TrimWs(n->body);
+            const auto b = util::TrimAllWs(n->body);
             if (!b.empty()) {
               matched.append(b);
               matched.push_back('\n');
@@ -463,27 +471,29 @@ void RegisterMemoryTools(ToolRegistry& registry, fs::path memory_path) {
         const std::string title = args.value("title", std::string{});
         const std::string content = args.value("content", std::string{});
         const bool pin = args.value("pin", false);
-        if (TrimWs(section).empty() || TrimWs(title).empty()) {
+        if (util::TrimAllWs(section).empty() || util::TrimAllWs(title).empty()) {
           return {"section and title are required", true, "memory_upsert", "",
                   true};
         }
+        const std::lock_guard<std::mutex> lock(g_memory_io_mu);
+        const std::string safe_content = org::EscapeOrgBodyHeadings(content);
         org::OrgDocument doc = load_mem_doc();
         std::string sec_id;
         for (const auto& rid : doc.root_ids) {
           if (const auto* r = doc.Find(rid);
-              r && org::EqualsIgnoreCaseAscii(TrimWs(r->title), TrimWs(section))) {
+              r && util::EqualsIgnoreCaseAscii(util::TrimAllWs(r->title), util::TrimAllWs(section))) {
             sec_id = rid;
             break;
           }
         }
         if (sec_id.empty()) {
-          sec_id = org::AddChildNode(doc, {}, org::NodeKind::Raw, TrimWs(section));
+          sec_id = org::AddChildNode(doc, {}, org::NodeKind::Raw, util::TrimAllWs(section));
         }
         std::string entry_id;
         if (const auto* sec = doc.Find(sec_id)) {
           for (const auto& cid : sec->children) {
             if (const auto* ch = doc.Find(cid);
-                ch && org::EqualsIgnoreCaseAscii(TrimWs(ch->title), TrimWs(title))) {
+                ch && util::EqualsIgnoreCaseAscii(util::TrimAllWs(ch->title), util::TrimAllWs(title))) {
               entry_id = cid;
               break;
             }
@@ -491,9 +501,9 @@ void RegisterMemoryTools(ToolRegistry& registry, fs::path memory_path) {
         }
         if (entry_id.empty()) {
           entry_id = org::AddChildNode(doc, sec_id, org::NodeKind::Raw,
-                                       TrimWs(title), content);
+                                       util::TrimAllWs(title), safe_content);
         } else {
-          org::SetNodeRawBody(doc, entry_id, content);
+          org::SetNodeRawBody(doc, entry_id, safe_content);
         }
         if (const auto* en = doc.Find(entry_id); en && (org::HasTag(*en, "pin") != pin)) {
           org::ToggleNodeTag(doc, entry_id, "pin");
@@ -530,17 +540,18 @@ void RegisterMemoryTools(ToolRegistry& registry, fs::path memory_path) {
       },
       [memory_path, load_mem_doc](const nlohmann::json& args,
                                   const ToolContext&) -> ToolOutput {
-        const std::string target = std::string(TrimWs(args.value("target", std::string{})));
+        const std::string target = std::string(util::TrimAllWs(args.value("target", std::string{})));
         if (target.empty()) {
           return {"target is required", true, "memory_delete", "", true};
         }
+        const std::lock_guard<std::mutex> lock(g_memory_io_mu);
         org::OrgDocument doc = load_mem_doc();
         std::string found_id;
         if (doc.Find(target)) {
           found_id = target;
         } else {
           for (const auto& [id, n] : doc.nodes) {
-            if (org::EqualsIgnoreCaseAscii(TrimWs(n.title), target)) {
+            if (util::EqualsIgnoreCaseAscii(util::TrimAllWs(n.title), target)) {
               found_id = id;
               break;
             }

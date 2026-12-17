@@ -16,8 +16,12 @@
 #include <vector>
 
 #include "org/document.hpp"
+#include "org/escape.hpp"
 #include "org/parser.hpp"
+#include "util/atomic_fs.hpp"
 #include "util/file_kind.hpp"
+#include "util/subprocess.hpp"
+#include "util/text.hpp"
 
 namespace orgness::util {
 
@@ -25,35 +29,6 @@ namespace {
 
 constexpr size_t kMaxStdoutBytes = 16 * 1024 * 1024;
 constexpr size_t kMaxStderrBytes = 1 * 1024 * 1024;
-
-std::string ToLowerAscii(std::string_view s) {
-  std::string out(s);
-  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return out;
-}
-
-bool StartsWithIgnoreCaseAscii(std::string_view s, std::string_view prefix) {
-  return s.size() >= prefix.size() &&
-         org::EqualsIgnoreCaseAscii(s.substr(0, prefix.size()), prefix);
-}
-
-std::string_view TrimLeft(std::string_view s) {
-  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) {
-    s.remove_prefix(1);
-  }
-  return s;
-}
-
-std::string_view Trim(std::string_view s) {
-  s = TrimLeft(s);
-  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' ||
-                        s.back() == '\r' || s.back() == '\n')) {
-    s.remove_suffix(1);
-  }
-  return s;
-}
 
 std::string TrimTrailingNewlines(std::string_view s) {
   while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
@@ -176,14 +151,6 @@ struct ProcResult {
   std::string err;
 };
 
-void SetNonBlockCloexec(int fd) {
-  const int fl = ::fcntl(fd, F_GETFL, 0);
-  if (fl >= 0) {
-    ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-  }
-  ::fcntl(fd, F_SETFD, FD_CLOEXEC);
-}
-
 ProcResult RunProcessGroup(const std::vector<std::string>& argv,
                            const std::filesystem::path& cwd,
                            const std::filesystem::path& stdin_file,
@@ -191,187 +158,46 @@ ProcResult RunProcessGroup(const std::vector<std::string>& argv,
                            std::chrono::steady_clock::time_point deadline,
                            const std::atomic<bool>& cancel_flag) {
   ProcResult res;
-  int out_pipe[2] = {-1, -1};
-  int err_pipe[2] = {-1, -1};
-  int exec_pipe[2] = {-1, -1};
-  auto close_all = [&]() {
-    for (int fd : {out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1],
-                   exec_pipe[0], exec_pipe[1]}) {
-      if (fd >= 0) {
-        ::close(fd);
-      }
-    }
+  SubprocessSpec spec;
+  spec.argv = argv;
+  spec.cwd = cwd;
+  spec.max_stdout_bytes = kMaxStdoutBytes;
+  spec.max_stderr_bytes = kMaxStderrBytes;
+  spec.kill_on_output_limit = true;
+  spec.is_cancelled = [&cancel_flag]() {
+    return cancel_flag.load(std::memory_order_relaxed);
   };
-  if (::pipe(out_pipe) != 0 || ::pipe(err_pipe) != 0 || ::pipe(exec_pipe) != 0) {
-    res.err = std::string("pipe failed: ") + std::strerror(errno);
-    close_all();
+  const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+  spec.timeout_ms = static_cast<int>(std::max<long long>(1, rem_ms));
+  if (!stdin_file.empty()) {
+    auto data = ReadFileAll(stdin_file);
+    if (!data) {
+      res.err = data.error().message;
+      res.exec_errno = EIO;
+      return res;
+    }
+    spec.stdin_data = std::move(*data);
+  }
+  if (!babel_file_env.empty()) {
+    spec.env_overrides.emplace_back("ORGNESS_BABEL_FILE",
+                                    babel_file_env.string());
+  }
+  int exec_errno = 0;
+  auto run = RunSubprocess(spec, &exec_errno);
+  if (!run) {
+    res.err = run.error();
+    res.exec_errno = exec_errno != 0 ? exec_errno : EIO;
     return res;
   }
-  ::fcntl(exec_pipe[0], F_SETFD, FD_CLOEXEC);
-  ::fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
-
-  std::vector<char*> cargv;
-  cargv.reserve(argv.size() + 1);
-  for (const auto& a : argv) {
-    cargv.push_back(const_cast<char*>(a.c_str()));
-  }
-  cargv.push_back(nullptr);
-  const std::string cwd_str = cwd.string();
-  const std::string stdin_str = stdin_file.string();
-  const std::string env_file_str = babel_file_env.string();
-
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    res.err = std::string("fork failed: ") + std::strerror(errno);
-    close_all();
-    return res;
-  }
-  if (pid == 0) {
-    ::setpgid(0, 0);
-    ::close(out_pipe[0]);
-    ::close(err_pipe[0]);
-    ::close(exec_pipe[0]);
-    ::dup2(out_pipe[1], STDOUT_FILENO);
-    ::dup2(err_pipe[1], STDERR_FILENO);
-    ::close(out_pipe[1]);
-    ::close(err_pipe[1]);
-    const int in_fd = stdin_str.empty() ? ::open("/dev/null", O_RDONLY)
-                                        : ::open(stdin_str.c_str(), O_RDONLY);
-    if (in_fd >= 0) {
-      ::dup2(in_fd, STDIN_FILENO);
-      if (in_fd > STDERR_FILENO) {
-        ::close(in_fd);
-      }
-    }
-    if (!cwd_str.empty() && ::chdir(cwd_str.c_str()) != 0) {
-      const int e = errno;
-      const ssize_t ignored = ::write(exec_pipe[1], &e, sizeof(e));
-      (void)ignored;
-      ::_exit(126);
-    }
-    if (!env_file_str.empty()) {
-      ::setenv("ORGNESS_BABEL_FILE", env_file_str.c_str(), 1);
-    }
-    ::execvp(cargv[0], cargv.data());
-    const int e = errno;
-    const ssize_t ignored = ::write(exec_pipe[1], &e, sizeof(e));
-    (void)ignored;
-    ::_exit(127);
-  }
-
-  ::setpgid(pid, pid);
-  ::close(out_pipe[1]);
-  ::close(err_pipe[1]);
-  ::close(exec_pipe[1]);
-  out_pipe[1] = err_pipe[1] = exec_pipe[1] = -1;
-  SetNonBlockCloexec(out_pipe[0]);
-  SetNonBlockCloexec(err_pipe[0]);
-
-  char buf[16384];
-  bool killed = false;
-  auto kill_group = [&]() {
-    if (!killed) {
-      ::kill(-pid, SIGKILL);
-      killed = true;
-    }
-  };
-
-  while (out_pipe[0] >= 0 || err_pipe[0] >= 0) {
-    if (cancel_flag.load(std::memory_order_relaxed)) {
-      res.cancelled = true;
-      kill_group();
-      break;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      res.timed_out = true;
-      kill_group();
-      break;
-    }
-    const auto rem =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-            .count();
-    const int wait_ms = static_cast<int>(std::clamp<long long>(rem, 1, 100));
-    pollfd pfds[2];
-    int nfds = 0;
-    int out_idx = -1;
-    int err_idx = -1;
-    if (out_pipe[0] >= 0) {
-      out_idx = nfds;
-      pfds[nfds++] = {out_pipe[0], POLLIN, 0};
-    }
-    if (err_pipe[0] >= 0) {
-      err_idx = nfds;
-      pfds[nfds++] = {err_pipe[0], POLLIN, 0};
-    }
-    const int pr = ::poll(pfds, static_cast<nfds_t>(nfds), wait_ms);
-    if (pr < 0) {
-      if (errno == EINTR) continue;
-      kill_group();
-      break;
-    }
-    if (pr == 0) {
-      continue;
-    }
-    auto drain = [&](int& fd, std::string& dst, size_t cap, bool& trunc) {
-      for (;;) {
-        const ssize_t n = ::read(fd, buf, sizeof(buf));
-        if (n > 0) {
-          const size_t un = static_cast<size_t>(n);
-          if (dst.size() + un > cap) {
-            dst.append(buf, cap - dst.size());
-            trunc = true;
-            kill_group();
-            ::close(fd);
-            fd = -1;
-            return;
-          }
-          dst.append(buf, un);
-        } else if (n == 0) {
-          ::close(fd);
-          fd = -1;
-          return;
-        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          return;
-        } else if (errno != EINTR) {
-          ::close(fd);
-          fd = -1;
-          return;
-        }
-      }
-    };
-    if (out_idx >= 0 && (pfds[out_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-      drain(out_pipe[0], res.out, kMaxStdoutBytes, res.stdout_truncated);
-    }
-    if (err_idx >= 0 && (pfds[err_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
-      drain(err_pipe[0], res.err, kMaxStderrBytes, res.stderr_truncated);
-    }
-    if (killed) {
-      break;
-    }
-  }
-
-  if (out_pipe[0] >= 0) ::close(out_pipe[0]);
-  if (err_pipe[0] >= 0) ::close(err_pipe[0]);
-
-  int e = 0;
-  ssize_t en = 0;
-  do {
-    en = ::read(exec_pipe[0], &e, sizeof(e));
-  } while (en < 0 && errno == EINTR);
-  ::close(exec_pipe[0]);
-  if (en == static_cast<ssize_t>(sizeof(e))) {
-    res.exec_errno = e;
-  }
-
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  if (WIFEXITED(status)) {
-    res.exit_code = WEXITSTATUS(status);
-  } else if (WIFSIGNALED(status)) {
-    res.exit_code = 128 + WTERMSIG(status);
-  }
+  res.exit_code = run->exit_code;
+  res.out = std::move(run->stdout_data);
+  res.err = std::move(run->stderr_data);
+  res.stdout_truncated = run->stdout_truncated;
+  res.stderr_truncated = run->stderr_truncated;
+  res.timed_out = run->timed_out;
+  res.cancelled = run->cancelled;
   return res;
 }
 
@@ -485,16 +311,16 @@ bool IsBlockEndKind(std::string_view trimmed_line, std::string_view kind_lower) 
   if (!StartsWithIgnoreCaseAscii(trimmed_line, "#+end_")) {
     return false;
   }
-  return org::EqualsIgnoreCaseAscii(Trim(trimmed_line.substr(6)), kind_lower);
+  return EqualsIgnoreCaseAscii(TrimAllWs(trimmed_line.substr(6)), kind_lower);
 }
 
 bool IsDrawerStartLine(std::string_view trimmed_line) {
-  const std::string_view t = Trim(trimmed_line);
+  const std::string_view t = TrimAllWs(trimmed_line);
   if (t.size() < 3 || t.front() != ':' || t.back() != ':') {
     return false;
   }
   const std::string_view inner = t.substr(1, t.size() - 2);
-  if (org::EqualsIgnoreCaseAscii(inner, "END")) {
+  if (EqualsIgnoreCaseAscii(inner, "END")) {
     return false;
   }
   for (char c : inner) {
@@ -512,26 +338,6 @@ bool IsCol0Heading(std::string_view line) {
     ++stars;
   }
   return stars > 0 && stars < line.size() && line[stars] == ' ';
-}
-
-std::vector<std::string_view> SplitLinesView(std::string_view text) {
-  std::vector<std::string_view> lines;
-  size_t pos = 0;
-  while (pos <= text.size()) {
-    const size_t nl = text.find('\n', pos);
-    std::string_view line = (nl == std::string_view::npos)
-                                ? text.substr(pos)
-                                : text.substr(pos, nl - pos);
-    if (!line.empty() && line.back() == '\r') {
-      line.remove_suffix(1);
-    }
-    lines.push_back(line);
-    if (nl == std::string_view::npos) {
-      break;
-    }
-    pos = nl + 1;
-  }
-  return lines;
 }
 
 }  // namespace
@@ -605,44 +411,7 @@ std::string EscapeOrgExampleBody(std::string_view text) {
   if (trimmed.empty()) {
     return {};
   }
-  const auto lines = SplitLinesView(trimmed);
-  std::string out;
-  out.reserve(trimmed.size() + 8);
-  for (size_t idx = 0; idx < lines.size(); ++idx) {
-    if (idx > 0) {
-      out.push_back('\n');
-    }
-    const std::string_view line = lines[idx];
-    size_t i = 0;
-    while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) {
-      ++i;
-    }
-    const std::string_view rest = line.substr(i);
-    bool needs_comma = false;
-    if (StartsWithIgnoreCaseAscii(rest, "#+")) {
-      needs_comma = true;
-    } else if (!rest.empty() && rest.front() == '*') {
-      size_t stars = 0;
-      while (stars < rest.size() && rest[stars] == '*') {
-        ++stars;
-      }
-      if (stars == rest.size() || rest[stars] == ' ') {
-        needs_comma = true;
-      }
-    } else if (rest.size() > 1 && rest.front() == ',' &&
-               (rest[1] == '*' ||
-                StartsWithIgnoreCaseAscii(rest.substr(1), "#+"))) {
-      needs_comma = true;
-    }
-    if (needs_comma) {
-      out.append(line.substr(0, i));
-      out.push_back(',');
-      out.append(rest);
-    } else {
-      out.append(line);
-    }
-  }
-  return out;
+  return org::EscapeOrgExampleBody(trimmed);
 }
 
 BabelOutcome RunBabelBlock(const BabelRequest& req,
@@ -813,6 +582,20 @@ BabelOutcome RunBabelBlock(const BabelRequest& req,
     out.notice = "cancelled";
     return out;
   }
+  if (proc.exec_errno != 0) {
+    out.notice = !proc.err.empty()
+                     ? proc.err
+                     : (*invoked_bin + ": " + std::strerror(proc.exec_errno));
+    return out;
+  }
+  if (proc.stdout_truncated) {
+    out.notice = "output truncated (>16 MB)";
+    return out;
+  }
+  if (proc.stderr_truncated) {
+    out.notice = "stderr truncated (>1 MB)";
+    return out;
+  }
   if (proc.timed_out) {
     out.timed_out = true;
     out.exit_code = proc.exit_code;
@@ -822,18 +605,6 @@ BabelOutcome RunBabelBlock(const BabelRequest& req,
       out.formatted_result = FormatExampleBlock(FormatDiagnosticText(
           proc, "[timeout after " + std::to_string(hdr.timeout_sec) + "s]"));
     }
-    return out;
-  }
-  if (proc.exec_errno != 0) {
-    out.notice = *invoked_bin + ": " + std::strerror(proc.exec_errno);
-    return out;
-  }
-  if (proc.stdout_truncated) {
-    out.notice = "output truncated (>16 MB)";
-    return out;
-  }
-  if (proc.stderr_truncated) {
-    out.notice = "stderr truncated (>1 MB)";
     return out;
   }
 
@@ -868,14 +639,14 @@ BabelOutcome RunBabelBlock(const BabelRequest& req,
     }
     out.modify_document = true;
     out.formatted_result = FormatFileResultLink(abs_file, org_dir, hdr.file);
-    if (!Trim(proc.err).empty()) {
+    if (!TrimAllWs(proc.err).empty()) {
       out.notice = "ok (stderr)";
     }
     return out;
   }
 
   if (hdr.mode == BabelResultsMode::File) {
-    const std::string_view rel = Trim(proc.out);
+    const std::string_view rel = TrimAllWs(proc.out);
     if (rel.empty()) {
       out.modify_document = true;
       out.formatted_result.clear();
@@ -901,7 +672,7 @@ BabelOutcome RunBabelBlock(const BabelRequest& req,
         }
         out.modify_document = true;
         out.formatted_result = "#+RESULTS:\n[[" + stored.relative_link + "]]";
-        if (!Trim(proc.err).empty()) {
+        if (!TrimAllWs(proc.err).empty()) {
           out.notice = "ok (stderr)";
         }
         return out;
@@ -949,14 +720,14 @@ std::optional<std::string> UpsertBabelResultInBody(
   };
   std::vector<SrcBlockInfo> blocks;
   for (size_t i = 0; i < lines.size(); ++i) {
-    const std::string_view trimmed = TrimLeft(lines[i]);
+    const std::string_view trimmed = TrimLeftWs(lines[i]);
     std::string kind;
     if (!TryParseBlockBeginKind(trimmed, kind)) {
       continue;
     }
     size_t j = i + 1;
     std::string code;
-    while (j < lines.size() && !IsBlockEndKind(TrimLeft(lines[j]), kind)) {
+    while (j < lines.size() && !IsBlockEndKind(TrimLeftWs(lines[j]), kind)) {
       if (kind == "src") {
         if (j > i + 1) {
           code.push_back('\n');
@@ -969,7 +740,7 @@ std::optional<std::string> UpsertBabelResultInBody(
       break;
     }
     if (kind == "src") {
-      const size_t indent_len = lines[j].size() - TrimLeft(lines[j]).size();
+      const size_t indent_len = lines[j].size() - TrimLeftWs(lines[j]).size();
       blocks.push_back(
           {i, j, std::string(lines[j].substr(0, indent_len)), std::move(code)});
     }
@@ -993,25 +764,26 @@ std::optional<std::string> UpsertBabelResultInBody(
   }
 
   size_t r = target->end_line + 1;
-  while (r < lines.size() && Trim(lines[r]).empty()) {
+  while (r < lines.size() && TrimAllWs(lines[r]).empty()) {
     ++r;
   }
   size_t replace_start = target->end_line + 1;
   size_t replace_end = target->end_line + 1;
   bool had_existing = false;
-  if (r < lines.size() && StartsWithIgnoreCaseAscii(TrimLeft(lines[r]), "#+results:")) {
+  if (r < lines.size() &&
+      StartsWithIgnoreCaseAscii(TrimLeftWs(lines[r]), "#+results:")) {
     had_existing = true;
     ++r;
     while (r < lines.size() &&
-           StartsWithIgnoreCaseAscii(TrimLeft(lines[r]), "#+attr_")) {
+           StartsWithIgnoreCaseAscii(TrimLeftWs(lines[r]), "#+attr_")) {
       ++r;
     }
-    if (r < lines.size() && !Trim(lines[r]).empty()) {
-      const std::string_view first = TrimLeft(lines[r]);
+    if (r < lines.size() && !TrimAllWs(lines[r]).empty()) {
+      const std::string_view first = TrimLeftWs(lines[r]);
       std::string kind;
       if (TryParseBlockBeginKind(first, kind)) {
         ++r;
-        while (r < lines.size() && !IsBlockEndKind(TrimLeft(lines[r]), kind)) {
+        while (r < lines.size() && !IsBlockEndKind(TrimLeftWs(lines[r]), kind)) {
           ++r;
         }
         if (r < lines.size()) {
@@ -1020,7 +792,7 @@ std::optional<std::string> UpsertBabelResultInBody(
       } else if (IsDrawerStartLine(first)) {
         ++r;
         while (r < lines.size() &&
-               !org::EqualsIgnoreCaseAscii(Trim(lines[r]), ":END:")) {
+               !EqualsIgnoreCaseAscii(TrimAllWs(lines[r]), ":END:")) {
           ++r;
         }
         if (r < lines.size()) {
@@ -1028,22 +800,22 @@ std::optional<std::string> UpsertBabelResultInBody(
         }
       } else if (first == ":" || first.starts_with(": ")) {
         while (r < lines.size()) {
-          const std::string_view t = TrimLeft(lines[r]);
+          const std::string_view t = TrimLeftWs(lines[r]);
           if (t != ":" && !t.starts_with(": ")) {
             break;
           }
           ++r;
         }
       } else if (first.starts_with("|")) {
-        while (r < lines.size() && TrimLeft(lines[r]).starts_with("|")) {
+        while (r < lines.size() && TrimLeftWs(lines[r]).starts_with("|")) {
           ++r;
         }
       } else {
         while (r < lines.size()) {
           const std::string_view cur = lines[r];
-          const std::string_view t = TrimLeft(cur);
-          if (Trim(cur).empty() || IsCol0Heading(cur) || t.starts_with("#+") ||
-              IsDrawerStartLine(t)) {
+          const std::string_view t = TrimLeftWs(cur);
+          if (TrimAllWs(cur).empty() || IsCol0Heading(cur) ||
+              t.starts_with("#+") || IsDrawerStartLine(t)) {
             break;
           }
           ++r;
@@ -1071,13 +843,13 @@ std::optional<std::string> UpsertBabelResultInBody(
         out_lines.emplace_back(rl);
       }
     }
-    if (replace_end < lines.size() && !Trim(lines[replace_end]).empty()) {
+    if (replace_end < lines.size() && !TrimAllWs(lines[replace_end]).empty()) {
       out_lines.emplace_back();
     }
   }
   size_t tail_start = replace_end;
   if (formatted_result.empty()) {
-    while (tail_start < lines.size() && Trim(lines[tail_start]).empty()) {
+    while (tail_start < lines.size() && TrimAllWs(lines[tail_start]).empty()) {
       ++tail_start;
     }
     if (tail_start < lines.size()) {

@@ -1,7 +1,9 @@
 #include "util/file_kind.hpp"
 
+#include "util/atomic_fs.hpp"
+#include "util/text.hpp"
+
 #include <algorithm>
-#include <cctype>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
@@ -14,23 +16,10 @@ namespace orgness::util {
 namespace {
 
 std::string NormalizeMime(std::string_view raw) {
-  const size_t semi = raw.find(';');
-  if (semi != std::string_view::npos) {
+  if (const size_t semi = raw.find(';'); semi != std::string_view::npos) {
     raw = raw.substr(0, semi);
   }
-  while (!raw.empty() &&
-         std::isspace(static_cast<unsigned char>(raw.front()))) {
-    raw.remove_prefix(1);
-  }
-  while (!raw.empty() &&
-         std::isspace(static_cast<unsigned char>(raw.back()))) {
-    raw.remove_suffix(1);
-  }
-  std::string out(raw);
-  std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return out;
+  return ToLowerAscii(TrimAllWs(raw));
 }
 
 class MagicHandle {
@@ -81,61 +70,8 @@ MagicHandle& SharedMagic() {
   return instance;
 }
 
-bool StartsWithIgnoreCase(std::string_view s, std::string_view prefix) {
-  if (s.size() < prefix.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < prefix.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(s[i])) !=
-        std::tolower(static_cast<unsigned char>(prefix[i]))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-std::vector<std::string> SplitCommand(std::string_view spec) {
-  std::vector<std::string> out;
-  std::string cur;
-  bool in_token = false;
-  char quote = '\0';
-  for (size_t i = 0; i < spec.size(); ++i) {
-    const char c = spec[i];
-    if (quote != '\0') {
-      if (c == quote) {
-        quote = '\0';
-      } else if (c == '\\' && quote == '"' && i + 1 < spec.size()) {
-        cur.push_back(spec[++i]);
-      } else {
-        cur.push_back(c);
-      }
-      continue;
-    }
-    if (c == '\'' || c == '"') {
-      quote = c;
-      in_token = true;
-    } else if (std::isspace(static_cast<unsigned char>(c))) {
-      if (in_token) {
-        out.push_back(std::move(cur));
-        cur.clear();
-        in_token = false;
-      }
-    } else if (c == '\\' && i + 1 < spec.size()) {
-      cur.push_back(spec[++i]);
-      in_token = true;
-    } else {
-      cur.push_back(c);
-      in_token = true;
-    }
-  }
-  if (in_token) {
-    out.push_back(std::move(cur));
-  }
-  return out;
-}
-
 bool ParsePositiveInt(std::string_view sv, int& out) {
-  if (sv.empty() || !std::isdigit(static_cast<unsigned char>(sv.front()))) {
+  if (sv.empty() || !IsAsciiDigit(sv.front())) {
     return false;
   }
   int val = 0;
@@ -145,20 +81,6 @@ bool ParsePositiveInt(std::string_view sv, int& out) {
   }
   out = val;
   return true;
-}
-
-bool ContainsIgnoreCaseAscii(std::string_view haystack,
-                             std::string_view needle) {
-  if (needle.empty() || needle.size() > haystack.size()) {
-    return false;
-  }
-  const auto it = std::search(
-      haystack.begin(), haystack.end(), needle.begin(), needle.end(),
-      [](char a, char b) {
-        return std::tolower(static_cast<unsigned char>(a)) ==
-               std::tolower(static_cast<unsigned char>(b));
-      });
-  return it != haystack.end();
 }
 
 std::string DetectEditorName(const std::vector<std::string>& cmd) {
@@ -172,7 +94,8 @@ std::string DetectEditorName(const std::vector<std::string>& cmd) {
         ++idx;
         break;
       }
-      if (!tok.empty() && (tok.front() == '-' || tok.find('=') != std::string::npos)) {
+      if (!tok.empty() &&
+          (tok.front() == '-' || tok.find('=') != std::string::npos)) {
         ++idx;
         continue;
       }
@@ -182,11 +105,7 @@ std::string DetectEditorName(const std::vector<std::string>& cmd) {
   if (idx >= cmd.size()) {
     return {};
   }
-  std::string name = std::filesystem::path(cmd[idx]).filename().string();
-  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
-    return static_cast<char>(std::tolower(c));
-  });
-  return name;
+  return ToLowerAscii(std::filesystem::path(cmd[idx]).filename().string());
 }
 
 bool IsRelativeRawFilePath(std::string_view path_part) {
@@ -200,7 +119,7 @@ bool IsRelativeRawFilePath(std::string_view path_part) {
 }  // namespace
 
 FileLinkSpec ParseFileLinkTarget(std::string_view file_target) {
-  if (StartsWithIgnoreCase(file_target, "file:")) {
+  if (StartsWithIgnoreCaseAscii(file_target, "file:")) {
     file_target.remove_prefix(5);
   }
   FileLinkSpec spec;
@@ -239,12 +158,7 @@ std::filesystem::path ResolveParsedFilePath(
   if (raw.starts_with("///")) {
     raw.erase(0, 2);
   }
-  if (raw == "~" || raw.starts_with("~/")) {
-    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-      raw = std::string(home) + raw.substr(1);
-    }
-  }
-  std::filesystem::path p(raw);
+  std::filesystem::path p = ExpandTilde(raw);
   if (p.is_relative() && !base_dir.empty()) {
     p = base_dir / p;
   }
@@ -386,7 +300,7 @@ std::vector<std::string> BuildEditorCommand(const std::filesystem::path& path,
                                             std::string_view editor_spec,
                                             int line,
                                             int column) {
-  std::vector<std::string> cmd = SplitCommand(editor_spec);
+  std::vector<std::string> cmd = SplitShellWords(editor_spec);
   if (cmd.empty()) {
     cmd.emplace_back("nano");
   }

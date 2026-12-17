@@ -1,263 +1,128 @@
 #include "util/hooks.hpp"
 
-#include "org/document.hpp"
 #include "util/log.hpp"
+#include "util/reflect.hpp"
+#include "util/subprocess.hpp"
+#include "util/text.hpp"
 
 #include <algorithm>
-#include <cerrno>
-#include <chrono>
-#include <csignal>
-#include <cstdlib>
-#include <fcntl.h>
-#include <mutex>
-#include <poll.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <charconv>
 
 namespace orgness::util {
 
 namespace {
 
-std::once_flag g_sigpipe_once;
 constexpr size_t kMaxHookOutputBytes = 4096;
 
-void EnsureIgnoreSigpipe() {
-  std::call_once(g_sigpipe_once, [] { std::signal(SIGPIPE, SIG_IGN); });
-}
-
-void CloseFd(int& fd) {
-  if (fd >= 0) {
-    ::close(fd);
-    fd = -1;
-  }
-}
-
-std::string TrimOutput(std::string s) {
-  while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
+std::string TrimHookOutput(std::string s) {
+  while (!s.empty() &&
+         (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) {
     s.pop_back();
   }
   return s;
 }
 
-void SpawnAsyncHook(const HookSpec& hook,
-                    const std::string& stdin_payload,
-                    const std::vector<std::pair<std::string, std::string>>& env) {
-  int in_pipe[2] = {-1, -1};
-  if (::pipe(in_pipe) != 0) {
-    return;
-  }
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    CloseFd(in_pipe[0]);
-    CloseFd(in_pipe[1]);
-    return;
-  }
-  if (pid == 0) {
-    // Double-fork so the hook is reparented to init/subreaper (no zombies).
-    const pid_t grand = ::fork();
-    if (grand != 0) {
-      ::_exit(0);
-    }
-    (void)::setsid();
-    (void)::dup2(in_pipe[0], STDIN_FILENO);
-    const int devnull = ::open("/dev/null", O_WRONLY);
-    if (devnull >= 0) {
-      (void)::dup2(devnull, STDOUT_FILENO);
-      (void)::dup2(devnull, STDERR_FILENO);
-      if (devnull > STDERR_FILENO) ::close(devnull);
-    }
-    ::close(in_pipe[0]);
-    ::close(in_pipe[1]);
-    for (const auto& [k, v] : env) {
-      (void)::setenv(k.c_str(), v.c_str(), 1);
-    }
-    ::execl("/bin/sh", "sh", "-c", hook.command.c_str(),
-            static_cast<char*>(nullptr));
-    ::_exit(127);
-  }
-  CloseFd(in_pipe[0]);
-  size_t off = 0;
-  while (off < stdin_payload.size()) {
-    const ssize_t n =
-        ::write(in_pipe[1], stdin_payload.data() + off, stdin_payload.size() - off);
-    if (n <= 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    off += static_cast<size_t>(n);
-  }
-  CloseFd(in_pipe[1]);
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-}
-
-HookOutcome RunSyncHook(
-    const HookSpec& hook,
-    const std::string& stdin_payload,
-    const std::vector<std::pair<std::string, std::string>>& env) {
-  int in_pipe[2] = {-1, -1};
-  int out_pipe[2] = {-1, -1};
-  if (::pipe(in_pipe) != 0) {
-    return {};
-  }
-  if (::pipe(out_pipe) != 0) {
-    CloseFd(in_pipe[0]);
-    CloseFd(in_pipe[1]);
-    return {};
-  }
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    CloseFd(in_pipe[0]);
-    CloseFd(in_pipe[1]);
-    CloseFd(out_pipe[0]);
-    CloseFd(out_pipe[1]);
-    return {};
-  }
-  if (pid == 0) {
-    (void)::setpgid(0, 0);
-    (void)::dup2(in_pipe[0], STDIN_FILENO);
-    (void)::dup2(out_pipe[1], STDOUT_FILENO);
-    (void)::dup2(out_pipe[1], STDERR_FILENO);
-    ::close(in_pipe[0]);
-    ::close(in_pipe[1]);
-    ::close(out_pipe[0]);
-    ::close(out_pipe[1]);
-    for (const auto& [k, v] : env) {
-      (void)::setenv(k.c_str(), v.c_str(), 1);
-    }
-    ::execl("/bin/sh", "sh", "-c", hook.command.c_str(),
-            static_cast<char*>(nullptr));
-    ::_exit(127);
-  }
-  (void)::setpgid(pid, pid);
-  CloseFd(in_pipe[0]);
-  CloseFd(out_pipe[1]);
-
-  size_t off = 0;
-  while (off < stdin_payload.size()) {
-    const ssize_t n =
-        ::write(in_pipe[1], stdin_payload.data() + off, stdin_payload.size() - off);
-    if (n <= 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    off += static_cast<size_t>(n);
-  }
-  CloseFd(in_pipe[1]);
-
-  const int fl = ::fcntl(out_pipe[0], F_GETFL, 0);
-  if (fl >= 0) {
-    (void)::fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK);
-  }
-  std::string output;
-  const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::seconds(std::clamp(hook.timeout_sec, 1, 60));
-  bool eof = false;
-  char buf[1024];
-  while (!eof) {
-    if (std::chrono::steady_clock::now() >= deadline) {
-      ::kill(-pid, SIGKILL);
-      util::Log().warn("hook '{}' timed out after {}s", hook.name,
-                       hook.timeout_sec);
-      break;
-    }
-    struct pollfd pfd{out_pipe[0], POLLIN | POLLHUP | POLLERR, 0};
-    const int pr = ::poll(&pfd, 1, 50);
-    if (pr <= 0) {
-      continue;
-    }
-    while (true) {
-      const ssize_t n = ::read(out_pipe[0], buf, sizeof(buf));
-      if (n > 0) {
-        if (output.size() < kMaxHookOutputBytes) {
-          output.append(buf, std::min(kMaxHookOutputBytes - output.size(),
-                                      static_cast<size_t>(n)));
-        }
-      } else if (n == 0) {
-        eof = true;
-        break;
-      } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-        break;
-      } else if (errno == EINTR) {
-        continue;
-      } else {
-        eof = true;
-        break;
-      }
-    }
-  }
-  CloseFd(out_pipe[0]);
-  int status = 0;
-  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  const int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-  HookOutcome res;
-  if (code == 2) {
-    res.blocked = true;
-    res.message = TrimOutput(std::move(output));
-    if (res.message.empty()) {
-      res.message = "blocked by hook '" + hook.name + "'";
-    }
-  } else if (code != 0) {
-    util::Log().warn("hook '{}' exited status={} msg='{}'", hook.name, code,
-                     TrimOutput(output));
-  }
-  return res;
-}
-
 }  // namespace
 
-std::vector<HookSpec> ParseHooksFromConfig(const llm::GlobalConfig& cfg) {
-  std::vector<HookSpec> out;
-  for (const auto& entry : cfg.hooks) {
-    const auto ev = entry.Get("EVENT");
-    const auto cmd = entry.Get("COMMAND");
-    if (!ev || !cmd || ev->empty() || cmd->empty()) {
-      continue;
+std::optional<HookSpec> ParseHookSpec(
+    std::string_view name,
+    const std::vector<std::pair<std::string, std::string>>& properties) {
+  HookSpec spec = FromOrgProperties<HookSpec>(properties);
+  spec.name = std::string(name);
+  // Accept legacy :TIMEOUT: only when :TIMEOUT_SEC: was not explicitly set.
+  bool has_timeout_sec = false;
+  for (const auto& [k, v] : properties) {
+    if (EqualsIgnoreCaseAscii(k, "TIMEOUT_SEC") && !TrimAllWs(v).empty()) {
+      has_timeout_sec = true;
+      break;
     }
-    HookSpec spec;
-    spec.name = entry.name;
-    spec.event = std::string(*ev);
-    spec.command = std::string(*cmd);
-    if (const auto a = entry.Get("ASYNC")) {
-      spec.async = org::EqualsIgnoreCaseAscii(*a, "true") || *a == "1" ||
-                   org::EqualsIgnoreCaseAscii(*a, "t");
-    }
-    if (const auto t = entry.Get("TIMEOUT")) {
-      const int v = std::atoi(std::string(*t).c_str());
-      if (v > 0) {
-        spec.timeout_sec = std::clamp(v, 1, 60);
+  }
+  if (!has_timeout_sec) {
+    for (const auto& [k, v] : properties) {
+      if (EqualsIgnoreCaseAscii(k, "TIMEOUT")) {
+        const std::string_view t = TrimAllWs(v);
+        int parsed = 0;
+        const auto [ptr, ec] =
+            std::from_chars(t.data(), t.data() + t.size(), parsed);
+        if (ec == std::errc{} && ptr == t.data() + t.size() && parsed > 0) {
+          spec.timeout_sec = parsed;
+        }
+        break;
       }
     }
-    out.push_back(std::move(spec));
   }
-  return out;
+  if (spec.event.empty() || spec.command.empty()) {
+    return std::nullopt;
+  }
+  spec.timeout_sec = std::clamp(spec.timeout_sec, 1, 60);
+  return spec;
 }
 
 HookOutcome RunHooks(
     const std::vector<HookSpec>& hooks,
     std::string_view event,
     const nlohmann::json& payload,
-    const std::vector<std::pair<std::string, std::string>>& extra_env) {
+    const std::vector<std::pair<std::string, std::string>>& extra_env,
+    const std::function<bool()>& is_cancelled,
+    bool force_async) {
   if (hooks.empty()) {
     return {};
   }
-  EnsureIgnoreSigpipe();
-  const std::string json_str = payload.dump();
+  const std::string json_str =
+      payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
   std::vector<std::pair<std::string, std::string>> env = extra_env;
   env.emplace_back("ORGNESS_EVENT", std::string(event));
+
   for (const auto& h : hooks) {
-    if (!org::EqualsIgnoreCaseAscii(h.event, event)) {
+    if (is_cancelled && is_cancelled()) {
+      break;
+    }
+    if (!EqualsIgnoreCaseAscii(h.event, event)) {
       continue;
     }
-    if (h.async) {
-      SpawnAsyncHook(h, json_str, env);
+    const bool run_async = force_async || h.async;
+    SubprocessSpec spec;
+    spec.shell_command = h.command;
+    spec.stdin_data = json_str;
+    spec.env_overrides = env;
+    spec.strip_sensitive_env = true;
+    spec.timeout_ms = std::clamp(h.timeout_sec, 1, 60) * 1000;
+    spec.max_stdout_bytes = kMaxHookOutputBytes;
+    spec.merge_stderr_to_stdout = true;
+    spec.detached_async = run_async;
+    spec.is_cancelled = is_cancelled;
+
+    const auto run = RunSubprocess(spec);
+    if (run_async) {
+      if (!run) {
+        Log().warn("async hook '{}' failed to spawn: {}", h.name, run.error());
+      }
       continue;
     }
-    HookOutcome res = RunSyncHook(h, json_str, env);
-    if (res.blocked && org::EqualsIgnoreCaseAscii(event, "pre_tool")) {
-      return res;
+    if (!run) {
+      Log().warn("hook '{}' failed to execute: {}", h.name, run.error());
+      continue;
+    }
+    if (run->cancelled) {
+      break;
+    }
+    if (run->timed_out) {
+      Log().warn("hook '{}' timed out after {}s", h.name, h.timeout_sec);
+      continue;
+    }
+    HookOutcome res;
+    if (run->exit_code == 2) {
+      res.blocked = true;
+      res.message = TrimHookOutput(run->stdout_data);
+      if (res.message.empty()) {
+        res.message = "blocked by hook '" + h.name + "'";
+      }
+      if (EqualsIgnoreCaseAscii(event, "pre_tool")) {
+        return res;
+      }
+    } else if (run->exit_code != 0) {
+      Log().warn("hook '{}' exited status={} msg='{}'", h.name, run->exit_code,
+                 TrimHookOutput(run->stdout_data));
     }
   }
   return {};
